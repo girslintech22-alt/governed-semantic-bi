@@ -28,9 +28,19 @@ Executed with deterministic **`ReplayLLMClient` replay fixtures** (not live Gemi
 | Avg LLM calls per question | 0.91 (31 total) |
 | Max LLM calls per question | 2 (`G34` correction; hard cap is 3) |
 
-### Live Gemini Results
-- **Status:** Opt-in only (`@pytest.mark.live`, requires `RUN_LIVE_TESTS=1` and `GEMINI_API_KEY`; capped at <=15 questions).
-- **Not run in offline CI.**
+### Live Gemini Results (Measured)
+Executed via `scripts/run_live_eval.py` against live Gemini (`GEMINI_MODEL` from `.env`, `RPM=10`, `use_cache=False`) on 12 questions (2 Tier 0, 7 Tier 1, 2 Investigation, 1 Forced Correction):
+
+| Metric | Measured Value |
+| --- | --- |
+| Questions evaluated | 12 |
+| Execution accuracy | 91.7% (11/12) |
+| Metric selection accuracy | 91.7% (11/12) |
+| Result correctness (vs golden SQL) | 83.3% (10/12) |
+| Corrections triggered | 2 (`G34` forced correction hit 3-call cap) |
+| Avg LLM calls per question | 1.0 (12 total) |
+| Max LLM calls per question | 3 |
+| Avg latency per question | 5175.45 ms (includes RPM=10 backoff on `G34`; 5–7 ms Tier 0, 825–2252 ms Tier 1/Investigation) |
 
 ---
 

@@ -157,51 +157,52 @@ def test_mcp_server_in_process_tools(sample_db: Path):
     server = create_mcp_server(db_path=sample_db, metrics_path=ROOT / "metrics.yaml")
 
     async def _exercise():
-        async with Client(server) as client:
-            tools_res = await client.list_tools()
-            tool_names = {t.name for t in tools_res.tools}
-            assert tool_names == {
-                "get_database_schema",
-                "get_semantic_metrics",
-                "execute_readonly_sql",
-            }
+        with anyio.fail_after(15):
+            async with Client(server) as client:
+                tools_res = await client.list_tools()
+                tool_names = {t.name for t in tools_res.tools}
+                assert tool_names == {
+                    "get_database_schema",
+                    "get_semantic_metrics",
+                    "execute_readonly_sql",
+                }
 
-            schema_res = await client.call_tool("get_database_schema", {"sample_rows": 1})
-            assert not schema_res.is_error
+                schema_res = await client.call_tool("get_database_schema", {"sample_rows": 1})
+                assert not schema_res.is_error
 
-            metrics_res = await client.call_tool("get_semantic_metrics", {})
-            assert not metrics_res.is_error
+                metrics_res = await client.call_tool("get_semantic_metrics", {})
+                assert not metrics_res.is_error
 
-            sql_ok = await client.call_tool(
-                "execute_readonly_sql",
-                {"sql": "SELECT COUNT(*) AS cnt FROM orders"},
-            )
-            assert not sql_ok.is_error
-            assert "cnt" in str(sql_ok.content)
+                sql_ok = await client.call_tool(
+                    "execute_readonly_sql",
+                    {"sql": "SELECT COUNT(*) AS cnt FROM orders"},
+                )
+                assert not sql_ok.is_error
+                assert "cnt" in str(sql_ok.content)
 
-            sql_bad = await client.call_tool(
-                "execute_readonly_sql",
-                {"sql": "DROP TABLE orders"},
-            )
-            assert "Forbidden" in str(sql_bad.content) or sql_bad.is_error
+                sql_bad = await client.call_tool(
+                    "execute_readonly_sql",
+                    {"sql": "DROP TABLE orders"},
+                )
+                assert "Forbidden" in str(sql_bad.content) or sql_bad.is_error
 
-            sql_pragma = await client.call_tool(
-                "execute_readonly_sql",
-                {"sql": "PRAGMA table_info(orders)"},
-            )
-            assert "Forbidden" in str(sql_pragma.content) or sql_pragma.is_error
+                sql_pragma = await client.call_tool(
+                    "execute_readonly_sql",
+                    {"sql": "PRAGMA table_info(orders)"},
+                )
+                assert "Forbidden" in str(sql_pragma.content) or sql_pragma.is_error
 
-            sql_sys = await client.call_tool(
-                "execute_readonly_sql",
-                {"sql": "SELECT * FROM sqlite_master"},
-            )
-            assert "Unapproved" in str(sql_sys.content) or sql_sys.is_error
+                sql_sys = await client.call_tool(
+                    "execute_readonly_sql",
+                    {"sql": "SELECT * FROM sqlite_master"},
+                )
+                assert "Unapproved" in str(sql_sys.content) or sql_sys.is_error
 
-            sql_malformed = await client.call_tool(
-                "execute_readonly_sql",
-                {"sql": "SELECT * FROM orders SELECT"},
-            )
-            assert "Malformed" in str(sql_malformed.content) or sql_malformed.is_error
+                sql_malformed = await client.call_tool(
+                    "execute_readonly_sql",
+                    {"sql": "SELECT * FROM orders SELECT"},
+                )
+                assert "Malformed" in str(sql_malformed.content) or sql_malformed.is_error
 
     anyio.run(_exercise)
 
