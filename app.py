@@ -17,6 +17,7 @@ from agent import (
     DiskCache,
     GeminiClient,
     RateLimitExceededError,
+    is_overview_question,
     run_bi_agent,
 )
 from engine import (
@@ -153,6 +154,8 @@ def _format_display_dataframe(df: pd.DataFrame) -> pd.DataFrame:
 def _answered_via(resp: AgentResponse) -> str:
     if resp.cache_hit:
         return "Cache"
+    if resp.profile_hit:
+        return "Dataset profile"
     if resp.template_hit:
         return "Template"
     return "Gemini"
@@ -179,9 +182,10 @@ def _execute_question(
             status.update(label="Completed via Cache", state="complete")
         else:
             is_tier0 = match_tier0_metric(question, st.session_state["semantic_cfg"]) is not None
+            is_overview = is_overview_question(question)
             in_disk = disk_cache.get(DiskCache.make_key(d_hash, question, c_hash)) is not None
 
-            if degraded_reason and not is_tier0 and not in_disk:
+            if degraded_reason and not is_tier0 and not is_overview and not in_disk:
                 resp = AgentResponse(
                     question=question,
                     status="needs_clarification",
@@ -413,7 +417,7 @@ def main() -> None:
                     else ""
                 )
 
-                if len(resp.rows) == 1:
+                if len(resp.rows) == 1 and not resp.profile_hit:
                     st.metric(label=label, value=val_str)
                 st.success(f"**Grounded Insight:** {resp.insight}")
 
@@ -451,7 +455,7 @@ def main() -> None:
                     st.plotly_chart(fig, use_container_width=True)
                 st.dataframe(_format_display_dataframe(raw_df), use_container_width=True, hide_index=True)
 
-                if resp.sql:
+                if resp.sql and not resp.profile_hit:
                     with st.expander("Final Governed SQL (copy from top-right)", expanded=False):
                         st.code(resp.sql, language="sql")
 
@@ -563,6 +567,7 @@ def main() -> None:
             total_llm = sum(r.llm_calls for r in hist)
             cache_hits = sum(1 for r in hist if r.cache_hit)
             template_hits = sum(1 for r in hist if r.template_hit)
+            profile_hits = sum(1 for r in hist if r.profile_hit)
             avg_agent_ms = round(sum(r.total_latency_ms for r in hist) / total_q, 2)
             sql_latencies = [t.latency_ms for r in hist for t in r.trace if t.sql]
             avg_sql_ms = round(sum(sql_latencies) / len(sql_latencies), 2) if sql_latencies else 0.0
@@ -571,13 +576,13 @@ def main() -> None:
             m_cols[0].metric("Questions", total_q)
             m_cols[1].metric("Success / Fail", f"{successes} / {failures}")
             m_cols[2].metric("LLM Calls (Corr.)", f"{total_llm} ({corrections})")
-            m_cols[3].metric("Cache / Template", f"{cache_hits} / {template_hits}")
+            m_cols[3].metric("Cache / Templ. / Prof.", f"{cache_hits} / {template_hits} / {profile_hits}")
             m_cols[4].metric("Avg Agent / SQL ms", f"{avg_agent_ms} / {avg_sql_ms}")
 
         lf_enabled = bool(_get_secret("LANGFUSE_PUBLIC_KEY") and _get_secret("LANGFUSE_SECRET_KEY"))
         st.caption(
             f"Observability (Langfuse): **{'Enabled (redacted)' if lf_enabled else 'Disabled (no keys)'}** | "
-            "Offline Eval Baseline: **34/34 golden questions (100% execution & result correctness)**"
+            "Offline Replay Baseline: **34/34 deterministic fixture suite** (see `docs/EVAL.md`)"
         )
 
     # --- Custom Footer ---
@@ -585,7 +590,7 @@ def main() -> None:
     st.markdown(
         f"[GitHub Repository]({GITHUB_REPO_URL}) · "
         f"[![Tests]({CI_BADGE_URL})]({GITHUB_REPO_URL}/actions/workflows/tests.yml) · "
-        "Offline eval: 34/34 golden suite (SQLGlot AST + SQLite read-only) · "
+        "Offline replay: 34/34 deterministic suite (SQLGlot AST + SQLite read-only) · "
         "*Privacy: schema, up to 2 truncated sample rows, and your question are sent to Gemini on Tier 1 queries.*",
     )
 

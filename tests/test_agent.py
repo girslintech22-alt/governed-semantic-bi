@@ -158,6 +158,8 @@ def test_unsupported_metric_lists_available_metrics(env_setup):
     assert resp.status == "unanswerable"
     assert "net_revenue" in (resp.clarification or "")
     assert "aov" in (resp.clarification or "")
+    assert "category" in (resp.clarification or "")
+    assert "Try:" in (resp.clarification or "")
 
 
 def test_langfuse_redaction_and_noop_without_keys(monkeypatch):
@@ -208,3 +210,59 @@ def test_max_three_gemini_calls_hard_cap(env_setup):
     assert r_inv.status == "ok"
     assert c_inv.total_invocations == 1
     assert r_inv.llm_calls == 1
+
+
+def test_overview_intent_routing():
+    from agent import is_overview_question
+
+    for phrase in (
+        "What is this data about?",
+        "Describe the dataset",
+        "What tables/columns do I have?",
+        "What can I ask?",
+        "Summarize the data",
+        "Show me the schema",
+    ):
+        assert is_overview_question(phrase), f"Expected overview match for {phrase!r}"
+
+    for non_overview in (
+        "net revenue by category",
+        "What is our net revenue?",
+        "Why did revenue decline last month?",
+    ):
+        assert not is_overview_question(non_overview), f"Did not expect overview match for {non_overview!r}"
+
+
+def test_dataset_overview_sample_and_custom_csv_zero_llm_calls(env_setup, tmp_path: Path):
+    db_path, d_hash, cfg, c_hash, cache = env_setup
+    client = ReplayLLMClient([])  # Would fail if any LLM call was made
+    resp = run_bi_agent("What is this data about?", db_path, d_hash, cfg, c_hash, client, cache=cache, use_cache=False)
+    assert resp.status == "ok"
+    assert resp.profile_hit is True
+    assert resp.llm_calls == 0
+    assert len(resp.rows) == 2
+    assert "orders" in resp.insight and "customers" in resp.insight
+    assert "net_revenue" in resp.insight
+    assert "Try asking:" in resp.insight
+
+    # Custom uploaded CSV with different columns -> lists unavailable metrics, 0 LLM calls
+    custom_db = tmp_path / "custom_prod.db"
+    custom_meta = load_csvs_to_sqlite(
+        {"products.csv": b"product_id,name,category,price\n1,Widget,Hardware,19.99\n2,Gadget,Hardware,29.99\n"},
+        custom_db,
+    )
+    resp_custom = run_bi_agent(
+        "Describe the data",
+        custom_db,
+        custom_meta["dataset_hash"],
+        cfg,
+        c_hash,
+        client,
+        cache=cache,
+        use_cache=False,
+    )
+    assert resp_custom.status == "ok"
+    assert resp_custom.profile_hit is True
+    assert resp_custom.llm_calls == 0
+    assert "Unavailable metrics" in resp_custom.insight
+    assert "net_revenue" in resp_custom.insight

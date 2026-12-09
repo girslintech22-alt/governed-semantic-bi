@@ -17,8 +17,10 @@ from pydantic import BaseModel, Field
 from engine import (
     ExecutionResult,
     SemanticConfig,
+    build_dataset_overview,
     choose_chart_spec,
     execute_readonly_sql,
+    generate_example_questions,
     generate_grounded_insight,
     get_database_schema,
     match_tier0_metric,
@@ -67,6 +69,7 @@ class AgentResponse(BaseModel):
     investigation_steps: list[dict[str, Any]] = Field(default_factory=list)
     cache_hit: bool = False
     template_hit: bool = False
+    profile_hit: bool = False
     llm_calls: int = 0
     tool_calls: int = 0
     correction_count: int = 0
@@ -412,10 +415,59 @@ def _extract_dimensions_used(sql: str | None, semantic_config: SemanticConfig | 
     ]
 
 
-def _available_metrics_help(semantic_config: SemanticConfig | None) -> str:
+def _available_metrics_help(
+    semantic_config: SemanticConfig | None,
+    schema: dict[str, Any] | None = None,
+) -> str:
     if not semantic_config or not semantic_config.metrics:
         return ""
-    return " Available governed metrics: " + ", ".join(sorted(semantic_config.metrics.keys())) + "."
+    parts = [" Available governed metrics: " + ", ".join(sorted(semantic_config.metrics.keys())) + "."]
+    if semantic_config.dimensions:
+        parts.append(" Available dimensions: " + ", ".join(sorted(semantic_config.dimensions.keys())) + ".")
+    if schema and schema.get("tables"):
+        meta = {
+            "tables": {
+                t: {
+                    "columns": [c["name"] for c in info.get("columns", [])],
+                    "dtypes": {c["name"]: c.get("type", "TEXT") for c in info.get("columns", [])},
+                }
+                for t, info in schema["tables"].items()
+            }
+        }
+        examples = generate_example_questions(semantic_config, meta, max_questions=3)
+        if examples:
+            parts.append(" Try: " + " | ".join(examples[:3]) + ".")
+    return "".join(parts)
+
+
+_OVERVIEW_PHRASES = (
+    "what is this data about",
+    "what is this dataset about",
+    "what's this data about",
+    "whats this data about",
+    "describe the data",
+    "describe this data",
+    "describe the dataset",
+    "describe this dataset",
+    "summarize the data",
+    "summarize this data",
+    "summarize the dataset",
+    "what tables do i have",
+    "what columns do i have",
+    "what tables and columns",
+    "what tables/columns",
+    "what can i ask",
+    "show me the schema",
+    "show schema",
+    "dataset overview",
+    "data overview",
+)
+
+
+def is_overview_question(question: str) -> bool:
+    """Deterministically detect dataset-overview intents before metric matching or LLM calls."""
+    norm = re.sub(r"\s+", " ", re.sub(r"[^\w\s/]", " ", question.lower())).strip()
+    return any(phrase in norm for phrase in _OVERVIEW_PHRASES)
 
 
 _INVESTIGATION_PATTERNS = (
@@ -743,6 +795,36 @@ def run_bi_agent(
         active_tracer.flush()
         return resp
 
+    # Overview branch (deterministic profile + semantic layer, 0 LLM calls)
+    if is_overview_question(clean_q):
+        ov = build_dataset_overview(db_path, semantic_config)
+        ov_resp = AgentResponse(
+            question=clean_q,
+            status="ok",
+            metric_used="dataset_profile",
+            rows=ov["rows"],
+            columns=ov["columns"],
+            chart_spec={"type": "table"},
+            insight=ov["summary"],
+            trace=[
+                TraceStep(
+                    attempt=1,
+                    tier="Dataset Profile",
+                    status="ok",
+                    observation=f"tables={len(ov['rows'])} | 0 LLM calls",
+                    latency_ms=round((time.perf_counter() - t0) * 1000, 2),
+                    llm_calls=0,
+                )
+            ],
+            profile_hit=True,
+            llm_calls=0,
+            tool_calls=0,
+            total_latency_ms=round((time.perf_counter() - t0) * 1000, 2),
+        )
+        if use_cache and cache is not None:
+            cache.set(cache_key, ov_resp)
+        return _finish(ov_resp)
+
     # Investigation branch (deterministic multi-step playbook, <=6 tool calls, <=1 LLM call)
     if semantic_config is not None and is_investigation_question(clean_q):
         inv_resp = _run_investigation_playbook(clean_q, db_path, semantic_config, llm_client, t0)
@@ -818,7 +900,7 @@ def run_bi_agent(
             and semantic_config is not None
             and "available governed metrics" not in msg.lower()
         ):
-            msg = msg.rstrip() + _available_metrics_help(semantic_config)
+            msg = msg.rstrip() + _available_metrics_help(semantic_config, schema=schema)
         trace.append(
             TraceStep(
                 attempt=1,

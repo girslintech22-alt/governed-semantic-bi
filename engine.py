@@ -1103,3 +1103,132 @@ def generate_grounded_insight(df: pd.DataFrame, metric_used: str | None = None) 
         return f"{prefix}Returned {len(df)} rows. {num_col} ranges from {min_val} to {max_val} (sum: {total_val})."
 
     return f"{prefix}Returned {len(df)} rows across {len(df.columns)} column(s)."
+
+
+def build_dataset_overview(
+    db_path: Path | str,
+    semantic_cfg: SemanticConfig | None = None,
+) -> dict[str, Any]:
+    """Build a deterministic dataset overview from SQLite schema, stats, and semantic layer (0 LLM calls)."""
+    db_path = Path(db_path)
+    if not db_path.exists():
+        return {
+            "rows": [],
+            "columns": [],
+            "summary": "No dataset is currently loaded.",
+            "available_metrics": [],
+            "unavailable_metrics": {},
+            "example_questions": [],
+        }
+
+    uri = f"{db_path.resolve().as_uri()}?mode=ro"
+    conn = sqlite3.connect(uri, uri=True, check_same_thread=False)
+    table_rows: list[dict[str, Any]] = []
+    meta_tables: dict[str, Any] = {}
+    detail_parts: list[str] = []
+
+    try:
+        tables = [
+            row[0]
+            for row in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name"
+            ).fetchall()
+        ]
+        for tbl in tables:
+            q_tbl = quote_identifier(tbl)
+            cols_info = conn.execute(f"PRAGMA table_info({q_tbl})").fetchall()
+            col_names = [r[1] for r in cols_info]
+            col_types = {r[1]: (r[2] or "TEXT") for r in cols_info}
+            row_count = int(conn.execute(f"SELECT COUNT(*) FROM {q_tbl}").fetchone()[0])
+
+            date_ranges: list[str] = []
+            distinct_summaries: list[str] = []
+
+            for col in col_names:
+                q_col = quote_identifier(col)
+                col_l = col.lower()
+                ctype = col_types[col].upper()
+
+                if any(k in col_l for k in ("date", "month", "year")):
+                    min_v, max_v = conn.execute(
+                        f"SELECT MIN({q_col}), MAX({q_col}) FROM {q_tbl} WHERE {q_col} IS NOT NULL"
+                    ).fetchone()
+                    if min_v is not None and max_v is not None:
+                        date_ranges.append(f"{col}: {min_v} to {max_v}")
+                elif (
+                    ("TEXT" in ctype or "CHAR" in ctype or ctype == "")
+                    and col_l != "name"
+                    and not col_l.endswith("_id")
+                ):
+                    cnt_row = conn.execute(
+                        f"SELECT COUNT(DISTINCT {q_col}) FROM {q_tbl} WHERE {q_col} IS NOT NULL"
+                    ).fetchone()
+                    n_dist = int(cnt_row[0]) if cnt_row else 0
+                    if 0 < n_dist <= 10 or col_l in ("category", "city", "segment", "status"):
+                        vals = [
+                            str(r[0])
+                            for r in conn.execute(
+                                f"SELECT DISTINCT {q_col} FROM {q_tbl} WHERE {q_col} IS NOT NULL ORDER BY {q_col} LIMIT 10"
+                            ).fetchall()
+                        ]
+                        if vals:
+                            distinct_summaries.append(f"{col} ({', '.join(vals)})")
+
+            meta_tables[tbl] = {
+                "rows": row_count,
+                "column_count": len(col_names),
+                "columns": col_names,
+                "dtypes": {
+                    c: (
+                        "int64"
+                        if "INT" in col_types[c].upper()
+                        else "float64"
+                        if "REAL" in col_types[c].upper() or "FLOAT" in col_types[c].upper()
+                        else "object"
+                    )
+                    for c in col_names
+                },
+            }
+            cols_typed = ", ".join(f"{c} ({col_types[c]})" for c in col_names)
+            table_rows.append(
+                {
+                    "table": tbl,
+                    "rows": row_count,
+                    "columns": cols_typed,
+                    "date_range": "; ".join(date_ranges) or "N/A",
+                    "distinct_values": "; ".join(distinct_summaries) or "N/A",
+                }
+            )
+            tbl_desc = f"**{tbl}** ({row_count:,} rows): {cols_typed}"
+            if date_ranges:
+                tbl_desc += f" | Dates: {'; '.join(date_ranges)}"
+            if distinct_summaries:
+                tbl_desc += f" | Values: {'; '.join(distinct_summaries)}"
+            detail_parts.append(tbl_desc)
+    finally:
+        conn.close()
+
+    dataset_meta = {"tables": meta_tables}
+    compat = check_metric_schema_compatibility(semantic_cfg, dataset_meta)
+    avail = compat["available"]
+    unavail = compat["unavailable"]
+    examples = generate_example_questions(semantic_cfg, dataset_meta, max_questions=6)
+
+    summary_lines = [
+        f"Loaded {len(table_rows)} table(s): " + " ; ".join(detail_parts) + ".",
+        "Available governed metrics: " + (", ".join(avail) if avail else "None") + ".",
+    ]
+    if unavail:
+        unavail_str = "; ".join(f"{m} ({why})" for m, why in unavail.items())
+        summary_lines.append(f"Unavailable metrics (missing columns/tables): {unavail_str}.")
+    if examples:
+        summary_lines.append("Try asking: " + " | ".join(examples[:6]))
+
+    return {
+        "rows": table_rows,
+        "columns": list(table_rows[0].keys()) if table_rows else [],
+        "summary": " ".join(summary_lines),
+        "available_metrics": avail,
+        "unavailable_metrics": unavail,
+        "example_questions": examples,
+    }
