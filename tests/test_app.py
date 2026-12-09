@@ -104,6 +104,17 @@ def test_app_smoke_ui_flows(monkeypatch, tmp_path: Path):
     assert resp1.template_hit is True
     assert resp1.llm_calls == 0
 
+    # 2b. Dataset overview -> 0 LLM calls + Dataset profile badge
+    at.text_input[0].set_value("What is this data about?")
+    _click_button(at.button, "Run Governed Query")
+    at.run()
+    assert not at.exception
+    ov_resp = at.session_state["last_response"]
+    assert ov_resp.status == "ok"
+    assert ov_resp.profile_hit is True
+    assert ov_resp.llm_calls == 0
+    assert any("Dataset profile" in c.value for c in at.caption)
+
     # 3. Repeat question -> cache hit + history populated
     _click_button(at.button, "Run Governed Query")
     at.run()
@@ -111,7 +122,7 @@ def test_app_smoke_ui_flows(monkeypatch, tmp_path: Path):
     resp2 = at.session_state["last_response"]
     assert resp2.cache_hit is True
     assert resp2.llm_calls == 0
-    assert len(at.session_state["history"]) == 2
+    assert len(at.session_state["history"]) == 3
 
     # 4. Pin to Dashboard
     _click_button(at.button, "Pin to Dashboard")
@@ -203,6 +214,15 @@ def test_app_degraded_mode_no_api_key(monkeypatch, tmp_path: Path):
     assert not at.exception
     assert at.session_state["last_response"].status == "ok"
     assert at.session_state["last_response"].template_hit is True
+
+    # Dataset overview works in degraded mode with 0 key
+    at.text_input[0].set_value("What tables/columns do I have?")
+    _click_button(at.button, "Run Governed Query")
+    at.run()
+    assert not at.exception
+    assert at.session_state["last_response"].status == "ok"
+    assert at.session_state["last_response"].profile_hit is True
+    assert at.session_state["last_response"].llm_calls == 0
 
     # Tier 1 degrades gracefully without crashing
     at.text_input[0].set_value("Show net revenue by category")
