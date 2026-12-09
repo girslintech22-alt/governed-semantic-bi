@@ -4,8 +4,11 @@ from __future__ import annotations
 
 import hashlib
 import io
+import logging
+import os
 import re
 import sqlite3
+import tempfile
 import time
 from pathlib import Path
 from typing import Any, Literal
@@ -19,6 +22,8 @@ from pydantic import BaseModel, Field, ValidationError, field_validator
 MAX_UPLOAD_BYTES = 5 * 1024 * 1024  # 5 MB
 DEFAULT_ROW_LIMIT = 200
 DEFAULT_TIMEOUT_SECONDS = 2.0
+
+logger = logging.getLogger(__name__)
 
 FORBIDDEN_SQL_KEYWORDS = {
     "INSERT",
@@ -103,6 +108,25 @@ def sanitize_identifier(name: str) -> str:
     if cleaned[0].isdigit():
         cleaned = f"t_{cleaned}"
     return cleaned
+
+
+def sanitize_column_names(columns: list[Any]) -> list[str]:
+    """Sanitize CSV column headers safely, handling empty/NaN headers and duplicates."""
+    seen: dict[str, int] = {}
+    result: list[str] = []
+    for idx, raw_col in enumerate(columns):
+        text = "" if raw_col is None or (isinstance(raw_col, float) and pd.isna(raw_col)) else str(raw_col).strip()
+        try:
+            col = sanitize_identifier(text) if text else f"col_{idx}"
+        except ValueError:
+            col = f"col_{idx}"
+        if col in seen:
+            seen[col] += 1
+            result.append(f"{col}_{seen[col]}")
+        else:
+            seen[col] = 0
+            result.append(col)
+    return result
 
 
 def strip_markdown_fences(sql: str) -> str:
@@ -190,56 +214,82 @@ def load_csvs_to_sqlite(
     db_path: Path | str,
     max_bytes: int = MAX_UPLOAD_BYTES,
 ) -> dict[str, Any]:
-    """Load CSV files/bytes into SQLite with sanitized table & column names.
+    """Load CSV files/bytes into SQLite atomically with sanitized table & column names.
 
+    Builds the database in a temporary file and atomically swaps it into ``db_path``
+    so concurrent sessions or reruns never collide on ``CREATE TABLE``.
     Returns metadata dict including dataset_hash and per-table row counts.
     """
+    if not csv_sources:
+        raise ValueError("No CSV sources provided.")
+
     db_path = Path(db_path)
     db_path.parent.mkdir(parents=True, exist_ok=True)
     hasher = hashlib.sha256()
     tables_info: dict[str, Any] = {}
 
-    if db_path.exists():
-        db_path.unlink()
+    tmp_fd, tmp_name = tempfile.mkstemp(
+        dir=db_path.parent,
+        prefix=f".{db_path.stem}_",
+        suffix=".tmp.db",
+    )
+    os.close(tmp_fd)
+    tmp_db_path = Path(tmp_name)
 
-    conn = sqlite3.connect(db_path)
     try:
-        with conn:
-            for raw_name, source in sorted(csv_sources.items()):
-                table_name = sanitize_identifier(Path(raw_name).stem)
-                if isinstance(source, Path):
-                    raw_bytes = source.read_bytes()
-                else:
-                    raw_bytes = source
+        conn = sqlite3.connect(tmp_db_path, timeout=30.0)
+        try:
+            conn.execute("PRAGMA busy_timeout = 5000")
+            with conn:
+                for raw_name, source in sorted(csv_sources.items()):
+                    table_name = sanitize_identifier(Path(raw_name).stem)
+                    raw_bytes = source.read_bytes() if isinstance(source, Path) else source
 
-                if len(raw_bytes) > max_bytes:
-                    raise ValueError(
-                        f"File {raw_name!r} exceeds max upload size of {max_bytes // (1024 * 1024)} MB."
-                    )
+                    if len(raw_bytes) > max_bytes:
+                        raise ValueError(
+                            f"File {raw_name!r} exceeds max upload size of {max_bytes // (1024 * 1024)} MB."
+                        )
 
-                df = pd.read_csv(io.BytesIO(raw_bytes))
-                df.columns = [sanitize_identifier(str(c)) for c in df.columns]
-                # Deduplicate column names if sanitization caused collisions
-                seen: dict[str, int] = {}
-                new_cols: list[str] = []
-                for col in df.columns:
-                    if col in seen:
-                        seen[col] += 1
-                        new_cols.append(f"{col}_{seen[col]}")
-                    else:
-                        seen[col] = 0
-                        new_cols.append(col)
-                df.columns = new_cols
+                    df = pd.read_csv(io.BytesIO(raw_bytes))
+                    if len(df.columns) == 0:
+                        raise ValueError(f"CSV {raw_name!r} has no columns.")
 
-                df.to_sql(table_name, conn, if_exists="replace", index=False)
-                hasher.update(table_name.encode("utf-8"))
-                hasher.update(raw_bytes)
-                tables_info[table_name] = {
-                    "rows": int(len(df)),
-                    "columns": list(df.columns),
-                }
+                    df.columns = sanitize_column_names(list(df.columns))
+
+                    try:
+                        df.to_sql(table_name, conn, if_exists="replace", index=False)
+                    except sqlite3.OperationalError as exc:
+                        logger.error(
+                            "SQLite OperationalError during ingestion: table=%s cols=%d err=%s",
+                            table_name,
+                            len(df.columns),
+                            exc,
+                        )
+                        raise
+
+                    hasher.update(table_name.encode("utf-8"))
+                    hasher.update(raw_bytes)
+                    tables_info[table_name] = {
+                        "rows": int(len(df)),
+                        "columns": list(df.columns),
+                    }
+        finally:
+            conn.close()
+
+        for attempt in range(5):
+            try:
+                os.replace(tmp_db_path, db_path)
+                break
+            except PermissionError:
+                if attempt == 4:
+                    raise
+                time.sleep(0.05)
     finally:
-        conn.close()
+        if tmp_db_path.exists():
+            try:
+                tmp_db_path.unlink()
+            except OSError:
+                pass
 
     return {
         "dataset_hash": hasher.hexdigest()[:16],

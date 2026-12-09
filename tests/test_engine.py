@@ -188,3 +188,33 @@ def test_mcp_server_in_process_tools(sample_db: Path):
             assert "Forbidden" in str(sql_bad.content) or sql_bad.is_error
 
     anyio.run(_exercise)
+
+
+def test_concurrent_csv_ingestion_and_edge_headers(tmp_path: Path):
+    import concurrent.futures
+
+    db_path = tmp_path / "concurrent.db"
+
+    def _load():
+        return load_csvs_to_sqlite(
+            {
+                "customers.csv": ROOT / "data" / "customers.csv",
+                "orders.csv": ROOT / "data" / "orders.csv",
+            },
+            db_path,
+        )
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
+        results = [f.result() for f in [ex.submit(_load) for _ in range(6)]]
+    assert all(r["tables"]["customers"]["rows"] == 18 for r in results)
+
+    # Empty/whitespace, duplicate, reserved keyword, and numeric-leading headers
+    edge_db = tmp_path / "edge.db"
+    meta = load_csvs_to_sqlite(
+        {"edge.csv": b",select,select,order-id!,123\n1,a,b,c,d\n"},
+        edge_db,
+    )
+    assert meta["tables"]["edge"]["rows"] == 1
+    res = execute_readonly_sql(edge_db, "SELECT * FROM edge")
+    assert res.ok and res.row_count == 1
+

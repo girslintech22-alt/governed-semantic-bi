@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import tempfile
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -66,7 +67,15 @@ EXAMPLE_QUESTIONS = [
 ]
 
 
+def _get_session_db_path() -> Path:
+    """Return a per-session SQLite path so concurrent users/reruns never collide."""
+    if "db_path" not in st.session_state:
+        st.session_state["db_path"] = CACHE_DIR / f"app_bi_{uuid.uuid4().hex[:12]}.db"
+    return Path(st.session_state["db_path"])
+
+
 def _init_session_state() -> None:
+    db_path = _get_session_db_path()
     if "metrics_yaml" not in st.session_state:
         st.session_state["metrics_yaml"] = DEFAULT_METRICS_PATH.read_text(encoding="utf-8")
 
@@ -76,7 +85,7 @@ def _init_session_state() -> None:
                 "customers.csv": ROOT_DIR / "data" / "customers.csv",
                 "orders.csv": ROOT_DIR / "data" / "orders.csv",
             },
-            DB_PATH,
+            db_path,
         )
         st.session_state["dataset_meta"] = meta
 
@@ -121,6 +130,7 @@ def main() -> None:
     st.set_page_config(page_title="Governed Semantic BI", layout="wide")
     _init_session_state()
 
+    db_path = _get_session_db_path()
     api_key = _get_secret("GEMINI_API_KEY")
     model_name = _get_secret("GEMINI_MODEL", "gemini-3.5-flash-lite")
     rpm_limit = int(_get_secret("GEMINI_RPM_LIMIT", "10") or "10")
@@ -149,7 +159,7 @@ def main() -> None:
         if uploaded_files and st.button("Load Uploaded CSVs"):
             try:
                 sources = {f.name: f.getvalue() for f in uploaded_files}
-                meta = load_csvs_to_sqlite(sources, DB_PATH)
+                meta = load_csvs_to_sqlite(sources, db_path)
                 st.session_state["dataset_meta"] = meta
                 st.session_state["session_cache"] = {}
                 st.success(f"Loaded {len(sources)} table(s). Hash: {meta['dataset_hash']}")
@@ -162,7 +172,7 @@ def main() -> None:
                     "customers.csv": ROOT_DIR / "data" / "customers.csv",
                     "orders.csv": ROOT_DIR / "data" / "orders.csv",
                 },
-                DB_PATH,
+                db_path,
             )
             st.session_state["dataset_meta"] = meta
             st.session_state["session_cache"] = {}
@@ -223,7 +233,7 @@ def main() -> None:
         else:
             resp = run_bi_agent(
                 question=question,
-                db_path=DB_PATH,
+                db_path=db_path,
                 dataset_hash=d_hash,
                 semantic_config=st.session_state["semantic_cfg"],
                 semantic_config_hash=c_hash,
