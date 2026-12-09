@@ -1,5 +1,7 @@
 # Governed Agentic Semantic BI Platform
 
+[![Tests](https://github.com/girslintech22-alt/governed-semantic-bi/actions/workflows/tests.yml/badge.svg)](https://github.com/girslintech22-alt/governed-semantic-bi/actions/workflows/tests.yml)
+
 A governed natural-language Business Intelligence platform combining a deterministic SQLite execution engine, a YAML semantic layer (`metrics.yaml`), a tiered agentic loop (`PLAN -> EXECUTE -> OBSERVE -> CORRECT -> RESPOND`) powered by Gemini (`gemini-3.5-flash-lite` default, configurable via `GEMINI_MODEL`), a Streamlit UI (`app.py`), and an MCP server (`mcp_server.py`).
 
 ## Architecture
@@ -12,7 +14,7 @@ flowchart TD
     Cache -->|Hit| UI
     Cache -->|Miss| T0["Tier 0: Semantic Template Match"]
     T0 -->|Match| Eng["Deterministic Engine (engine.py)"]
-    T0 -->|No Match| T1["Tier 1: Gemini 2.5 Flash Planner"]
+    T0 -->|No Match| T1["Tier 1: Gemini 3.5 Flash-Lite Planner"]
     T1 --> Eng
     Eng -->|SQLite Error / Safety Reject| Corr["Observe & Correct (up to 3 attempts)"]
     Corr --> T1
@@ -83,6 +85,10 @@ Example MCP client configuration:
 - **Join Governance Check:** Regex-based check comparing queried tables against declared `joins` in `metrics.yaml`.
 - **Double-Counting Warning:** Warns when a `JOIN` query uses `COUNT(` or `SUM(` without `DISTINCT`.
 - **Prompt-Injection Mitigation:** Truncates sample cell values (`max_str_len=40`) in schema prompts and labels them untrusted data.
+
+## Screenshots
+
+*Placeholder: add screenshots of the Ask, Dashboard, Semantic Layer, and Monitoring tabs after live verification.*
 
 ## Known Limitations
 

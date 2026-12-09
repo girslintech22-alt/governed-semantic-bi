@@ -271,7 +271,10 @@ def load_csvs_to_sqlite(
                     hasher.update(raw_bytes)
                     tables_info[table_name] = {
                         "rows": int(len(df)),
+                        "column_count": int(len(df.columns)),
                         "columns": list(df.columns),
+                        "null_counts": {str(c): int(df[c].isna().sum()) for c in df.columns},
+                        "dtypes": {str(c): str(df[c].dtype) for c in df.columns},
                     }
         finally:
             conn.close()
@@ -686,6 +689,113 @@ def choose_chart_spec(df: pd.DataFrame) -> dict[str, Any]:
     return {"type": "table"}
 
 
+_PALETTE = ["#0F766E", "#0284C7", "#14B8A6", "#38BDF8"]
+
+
+def humanize_label(name: str) -> str:
+    """Convert snake_case identifiers into readable display labels."""
+    if name.lower() == "aov":
+        return "AOV"
+    return " ".join(part.capitalize() for part in str(name).replace("-", "_").split("_") if part)
+
+
+def check_metric_schema_compatibility(
+    semantic_cfg: SemanticConfig | None,
+    dataset_meta: dict[str, Any],
+) -> dict[str, Any]:
+    """Deterministically check which governed metrics are supported by loaded tables/columns."""
+    if semantic_cfg is None:
+        return {"available": [], "unavailable": {}}
+
+    tables = dataset_meta.get("tables", {})
+    available: list[str] = []
+    unavailable: dict[str, str] = {}
+
+    for m_name, m_def in semantic_cfg.metrics.items():
+        missing_tables = [t for t in m_def.tables if t not in tables]
+        if missing_tables:
+            unavailable[m_name] = f"missing table(s): {', '.join(missing_tables)}"
+            continue
+
+        # Check explicit table.column references in sql_expression / sql_template
+        refs = re.findall(
+            r"\b([a-zA-Z_][a-zA-Z0-9_]*)\.([a-zA-Z_][a-zA-Z0-9_]*)\b",
+            f"{m_def.sql_expression} {m_def.sql_template}",
+        )
+        missing_cols: list[str] = []
+        for tbl, col in refs:
+            if tbl in tables:
+                tbl_cols = set(tables[tbl].get("columns", []))
+                if col not in tbl_cols and f"{tbl}.{col}" not in missing_cols:
+                    missing_cols.append(f"{tbl}.{col}")
+        if missing_cols:
+            unavailable[m_name] = f"missing column(s): {', '.join(missing_cols)}"
+        else:
+            available.append(m_name)
+
+    return {"available": available, "unavailable": unavailable}
+
+
+def generate_example_questions(
+    semantic_cfg: SemanticConfig | None,
+    dataset_meta: dict[str, Any],
+    max_questions: int = 6,
+) -> list[str]:
+    """Generate schema-aware clickable example questions without any LLM calls."""
+    tables = dataset_meta.get("tables", {})
+    compat = check_metric_schema_compatibility(semantic_cfg, dataset_meta)
+    avail_metrics = compat["available"]
+    questions: list[str] = []
+
+    if semantic_cfg is not None and avail_metrics:
+        for m_name in avail_metrics:
+            m_def = semantic_cfg.metrics[m_name]
+            phrase = m_def.synonyms[0] if m_def.synonyms else humanize_label(m_name).lower()
+            q = f"What is our {phrase}?" if "count" not in m_name else f"How many {phrase} do we have?"
+            if q not in questions:
+                questions.append(q)
+            if len(questions) >= 3:
+                break
+
+        # Add grouped / trend questions using actual categorical/date columns in schema
+        primary_metric = avail_metrics[0]
+        primary_label = humanize_label(primary_metric).lower()
+        for tbl_name, info in tables.items():
+            cols = info.get("columns", [])
+            dtypes = info.get("dtypes", {})
+            for col in cols:
+                col_l = col.lower()
+                if any(k in col_l for k in ("date", "month")) and len(questions) < max_questions:
+                    q = f"Show monthly {primary_label} trend"
+                    if q not in questions:
+                        questions.append(q)
+                elif (
+                    col_l not in ("id", "name", "status")
+                    and not col_l.endswith("_id")
+                    and "object" in str(dtypes.get(col, "object")).lower()
+                    or "str" in str(dtypes.get(col, "")).lower()
+                ):
+                    if col_l in ("category", "city", "segment", "region", "country", "department") and len(questions) < max_questions:
+                        q = f"Show {primary_label} by {col.replace('_', ' ')}"
+                        if q not in questions:
+                            questions.append(q)
+
+    # Fallback for custom uploaded schemas where governed metrics do not apply
+    if not questions and tables:
+        for tbl_name, info in tables.items():
+            cols = info.get("columns", [])
+            dtypes = info.get("dtypes", {})
+            questions.append(f"How many rows are in {tbl_name}?")
+            num_cols = [c for c in cols if any(t in str(dtypes.get(c, "")).lower() for t in ("int", "float"))]
+            cat_cols = [c for c in cols if c not in num_cols and not c.endswith("_id")]
+            if num_cols and cat_cols and len(questions) < max_questions:
+                questions.append(f"Show total {num_cols[0]} by {cat_cols[0]}")
+            if len(questions) >= max_questions:
+                break
+
+    return questions[:max_questions]
+
+
 def build_plotly_figure(df: pd.DataFrame, chart_spec: dict[str, Any]) -> go.Figure | None:
     """Build a Plotly figure if chart_spec is valid for df, else return None."""
     chart_type = chart_spec.get("type", "table")
@@ -701,16 +811,45 @@ def build_plotly_figure(df: pd.DataFrame, chart_spec: dict[str, Any]) -> go.Figu
     if plot_df.empty:
         return None
 
+    x_label = humanize_label(str(x_col))
+    y_label = humanize_label(str(y_col))
+    labels = {x_col: x_label, y_col: y_label}
+
     if chart_type == "line":
-        fig = px.line(plot_df, x=x_col, y=y_col, markers=True, title=f"{y_col} over {x_col}")
+        fig = px.line(
+            plot_df,
+            x=x_col,
+            y=y_col,
+            markers=True,
+            title=f"{y_label} over {x_label}",
+            labels=labels,
+            template="plotly_white",
+            color_discrete_sequence=_PALETTE,
+        )
     elif chart_type == "bar":
-        fig = px.bar(plot_df, x=x_col, y=y_col, title=f"{y_col} by {x_col}")
+        fig = px.bar(
+            plot_df,
+            x=x_col,
+            y=y_col,
+            title=f"{y_label} by {x_label}",
+            labels=labels,
+            template="plotly_white",
+            color_discrete_sequence=_PALETTE,
+        )
     elif chart_type == "scatter":
-        fig = px.scatter(plot_df, x=x_col, y=y_col, title=f"{y_col} vs {x_col}")
+        fig = px.scatter(
+            plot_df,
+            x=x_col,
+            y=y_col,
+            title=f"{y_label} vs {x_label}",
+            labels=labels,
+            template="plotly_white",
+            color_discrete_sequence=_PALETTE,
+        )
     else:
         return None
 
-    fig.update_layout(margin=dict(l=20, r=20, t=40, b=20))
+    fig.update_layout(margin=dict(l=24, r=24, t=48, b=24))
     return fig
 
 

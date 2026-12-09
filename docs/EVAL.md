@@ -5,7 +5,7 @@ All numbers below are directly measured from test and live runs in this workspac
 ## 1. Automated Test Suite (`pytest -q`)
 
 - **Command:** `pytest -q`
-- **Result:** **30 passed, 1 skipped** in **10.14s** (offline suite; `test_live_gemini_smoke_and_ablation` skipped when `RUN_LIVE_TESTS != 1`).
+- **Result:** **34 passed, 1 skipped** in **9.81s** (offline suite; `test_live_gemini_smoke_and_ablation` skipped when `RUN_LIVE_TESTS != 1`).
 
 ### Offline Golden Evaluation (`tests/test_evaluation.py::test_golden_evaluation_offline`)
 - **Questions evaluated:** 16 (`GOLDEN_SUITE`, `G01`–`G16`)
@@ -15,9 +15,9 @@ All numbers below are directly measured from test and live runs in this workspac
 
 ## 2. Streamlit UI Smoke Test (`streamlit.testing.v1.AppTest`)
 
-- **Test:** `tests/test_app.py::test_app_smoke_ui_flows` (included in the 30 passed above; standalone run: **1 passed in 4.06s**)
+- **Tests:** `tests/test_app.py` (`test_secrets_precedence_over_env`, `test_data_profile_compatibility_and_examples`, `test_app_smoke_ui_flows`, `test_app_degraded_mode_no_api_key`) — all included in the 34 passed above.
 - **LLM Client:** `ReplayLLMClient` (0 API quota used)
-- **Verified flows:** Sample data load, Tier 0 template hit (`llm_calls=0`), repeat question cache hit (`llm_calls=0`), Pin KPI Card, invalid YAML rejection, and chart fallback to table.
+- **Verified flows:** `st.secrets` precedence, degraded mode (no key), data profile & metric compatibility warnings, schema-aware examples, 4-tab layout (`Ask` / `Dashboard` / `Semantic Layer` / `Monitoring`), Tier 0 (`llm_calls=0`), repeat cache hit (`llm_calls=0`), clarification flow, Pin to Dashboard, invalid YAML rejection, chart fallback to table, and Reset Session.
 
 ## 3. Minimal-Quota Live Gemini Check (`gemini-3.5-flash-lite`)
 
