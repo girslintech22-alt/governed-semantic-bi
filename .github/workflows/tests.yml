@@ -18,6 +18,12 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           pip install -r requirements.txt ruff
+      - name: Verify clean venv install & module imports
+        run: |
+          python -m venv /tmp/fresh_bi_venv
+          /tmp/fresh_bi_venv/bin/python -m pip install --upgrade pip
+          /tmp/fresh_bi_venv/bin/pip install -r requirements.txt
+          /tmp/fresh_bi_venv/bin/python -c "import app, agent, engine, mcp_server, observability; print('Fresh venv imports OK')"
       - name: Lint and format check (ruff)
         run: |
           ruff check app.py agent.py engine.py mcp_server.py observability.py tests/
