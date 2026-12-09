@@ -1,0 +1,95 @@
+version: "1.0"
+
+global_rules:
+  - "Exclude cancelled orders (LOWER(TRIM(status)) = 'cancelled') from revenue, AOV, and completed order counts."
+  - "Handle NULLs consistently using COALESCE(amount, 0) and COALESCE(discount, 0)."
+  - "AOV equals net_revenue divided by completed order_count; guard division by zero with NULLIF(..., 0)."
+  - "Use COUNT(DISTINCT ...) on entity IDs (order_id, customer_id) to prevent join double-counting."
+  - "Status values have inconsistent casing; always normalize with LOWER(TRIM(status))."
+
+joins:
+  - left_table: orders
+    right_table: customers
+    left_key: customer_id
+    right_key: customer_id
+    join_type: LEFT JOIN
+    description: "Link each order to its customer attributes (city, segment, name)."
+
+metrics:
+  net_revenue:
+    description: "Total net revenue from completed orders (amount minus discount), excluding cancelled orders."
+    sql_expression: "ROUND(SUM(CASE WHEN LOWER(TRIM(orders.status)) != 'cancelled' THEN COALESCE(orders.amount, 0) - COALESCE(orders.discount, 0) ELSE 0 END), 2)"
+    sql_template: |
+      SELECT
+        ROUND(SUM(CASE WHEN LOWER(TRIM(orders.status)) != 'cancelled' THEN COALESCE(orders.amount, 0) - COALESCE(orders.discount, 0) ELSE 0 END), 2) AS net_revenue
+      FROM orders
+    synonyms:
+      - "net revenue"
+      - "total revenue"
+      - "total net revenue"
+      - "revenue"
+      - "total sales"
+      - "net sales"
+    tables:
+      - orders
+    business_rules:
+      - "Exclude cancelled orders (LOWER(TRIM(status)) != 'cancelled')."
+      - "Subtract COALESCE(discount, 0) from COALESCE(amount, 0)."
+
+  aov:
+    description: "Average Order Value: net revenue divided by completed order count."
+    sql_expression: "ROUND(SUM(CASE WHEN LOWER(TRIM(orders.status)) != 'cancelled' THEN COALESCE(orders.amount, 0) - COALESCE(orders.discount, 0) ELSE 0 END) * 1.0 / NULLIF(COUNT(DISTINCT CASE WHEN LOWER(TRIM(orders.status)) != 'cancelled' THEN orders.order_id END), 0), 2)"
+    sql_template: |
+      SELECT
+        ROUND(SUM(CASE WHEN LOWER(TRIM(orders.status)) != 'cancelled' THEN COALESCE(orders.amount, 0) - COALESCE(orders.discount, 0) ELSE 0 END) * 1.0 / NULLIF(COUNT(DISTINCT CASE WHEN LOWER(TRIM(orders.status)) != 'cancelled' THEN orders.order_id END), 0), 2) AS aov
+      FROM orders
+    synonyms:
+      - "aov"
+      - "average order value"
+      - "avg order value"
+      - "mean order value"
+      - "average basket size"
+    tables:
+      - orders
+    business_rules:
+      - "Numerator is net_revenue excluding cancelled orders."
+      - "Denominator is COUNT(DISTINCT order_id) for non-cancelled orders."
+      - "Guard against division by zero with NULLIF(..., 0)."
+
+  order_count:
+    description: "Total number of completed (non-cancelled) orders."
+    sql_expression: "COUNT(DISTINCT CASE WHEN LOWER(TRIM(orders.status)) != 'cancelled' THEN orders.order_id END)"
+    sql_template: |
+      SELECT
+        COUNT(DISTINCT CASE WHEN LOWER(TRIM(orders.status)) != 'cancelled' THEN orders.order_id END) AS order_count
+      FROM orders
+    synonyms:
+      - "order count"
+      - "total orders"
+      - "number of orders"
+      - "how many orders"
+      - "completed orders"
+    tables:
+      - orders
+    business_rules:
+      - "Exclude cancelled orders."
+      - "Use COUNT(DISTINCT orders.order_id) to avoid join double-counting."
+
+  unique_customers:
+    description: "Count of distinct customers with at least one non-cancelled order."
+    sql_expression: "COUNT(DISTINCT CASE WHEN LOWER(TRIM(orders.status)) != 'cancelled' THEN orders.customer_id END)"
+    sql_template: |
+      SELECT
+        COUNT(DISTINCT CASE WHEN LOWER(TRIM(orders.status)) != 'cancelled' THEN orders.customer_id END) AS unique_customers
+      FROM orders
+    synonyms:
+      - "unique customers"
+      - "distinct customers"
+      - "customer count"
+      - "how many customers"
+      - "active customers"
+    tables:
+      - orders
+    business_rules:
+      - "Use COUNT(DISTINCT orders.customer_id)."
+      - "Exclude cancelled orders."

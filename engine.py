@@ -1,0 +1,708 @@
+"""Deterministic SQL safety, execution, semantic layer validation, and chart/insight generation."""
+
+from __future__ import annotations
+
+import hashlib
+import io
+import re
+import sqlite3
+import time
+from pathlib import Path
+from typing import Any, Literal
+
+import pandas as pd
+import plotly.express as px
+import plotly.graph_objects as go
+import yaml
+from pydantic import BaseModel, Field, ValidationError, field_validator
+
+MAX_UPLOAD_BYTES = 5 * 1024 * 1024  # 5 MB
+DEFAULT_ROW_LIMIT = 200
+DEFAULT_TIMEOUT_SECONDS = 2.0
+
+FORBIDDEN_SQL_KEYWORDS = {
+    "INSERT",
+    "UPDATE",
+    "DELETE",
+    "DROP",
+    "ALTER",
+    "CREATE",
+    "REPLACE",
+    "TRUNCATE",
+    "PRAGMA",
+    "ATTACH",
+    "DETACH",
+    "VACUUM",
+    "REINDEX",
+    "BEGIN",
+    "COMMIT",
+    "ROLLBACK",
+    "SAVEPOINT",
+    "RELEASE",
+}
+
+ALLOWED_SQLITE_ACTIONS = {
+    sqlite3.SQLITE_SELECT,
+    sqlite3.SQLITE_READ,
+    sqlite3.SQLITE_FUNCTION,
+}
+if hasattr(sqlite3, "SQLITE_RECURSIVE"):
+    ALLOWED_SQLITE_ACTIONS.add(sqlite3.SQLITE_RECURSIVE)
+
+
+class JoinDefinition(BaseModel):
+    left_table: str
+    right_table: str
+    left_key: str
+    right_key: str
+    join_type: str = "LEFT JOIN"
+    description: str = ""
+
+
+class MetricDefinition(BaseModel):
+    description: str
+    sql_expression: str
+    sql_template: str
+    synonyms: list[str] = Field(default_factory=list)
+    tables: list[str] = Field(default_factory=list)
+    business_rules: list[str] = Field(default_factory=list)
+
+    @field_validator("sql_expression", "sql_template")
+    @classmethod
+    def _non_empty(cls, v: str) -> str:
+        if not v or not v.strip():
+            raise ValueError("SQL field must not be empty")
+        return v.strip()
+
+
+class SemanticConfig(BaseModel):
+    version: str = "1.0"
+    global_rules: list[str] = Field(default_factory=list)
+    joins: list[JoinDefinition] = Field(default_factory=list)
+    metrics: dict[str, MetricDefinition]
+
+
+class ExecutionResult(BaseModel):
+    ok: bool
+    sql: str
+    rows: list[dict[str, Any]] = Field(default_factory=list)
+    columns: list[str] = Field(default_factory=list)
+    row_count: int = 0
+    null_counts: dict[str, int] = Field(default_factory=dict)
+    latency_ms: float = 0.0
+    error: str | None = None
+    warnings: list[str] = Field(default_factory=list)
+
+
+def sanitize_identifier(name: str) -> str:
+    """Sanitize a table or column identifier to safe lowercase [a-z_][a-z0-9_]*."""
+    cleaned = re.sub(r"[^a-zA-Z0-9_]+", "_", name.strip().lower())
+    cleaned = re.sub(r"_+", "_", cleaned).strip("_")
+    if not cleaned:
+        raise ValueError(f"Invalid identifier: {name!r}")
+    if cleaned[0].isdigit():
+        cleaned = f"t_{cleaned}"
+    return cleaned
+
+
+def strip_markdown_fences(sql: str) -> str:
+    """Remove Markdown code fences around SQL if present."""
+    text = sql.strip()
+    fence_match = re.match(r"^```(?:sql|sqlite)?\s*\n?(.*?)\n?```$", text, re.DOTALL | re.IGNORECASE)
+    if fence_match:
+        return fence_match.group(1).strip()
+    return text
+
+
+def _strip_sql_strings_and_comments(sql: str) -> str:
+    """Replace string literals and comments with spaces for safe keyword/semicolon scanning."""
+    # Remove -- line comments and /* */ block comments
+    no_comments = re.sub(r"--[^\n]*", " ", sql)
+    no_comments = re.sub(r"/\*.*?\*/", " ", no_comments, flags=re.DOTALL)
+    # Replace single-quoted and double-quoted literals
+    no_strings = re.sub(r"'(?:''|[^'])*'", " '' ", no_comments)
+    no_strings = re.sub(r'"(?:""|[^"])*"', ' "" ', no_strings)
+    return no_strings
+
+
+def validate_sql_safety(sql: str) -> tuple[bool, str, str]:
+    """Deterministically validate that SQL is a single read-only SELECT/WITH statement.
+
+    Returns (is_valid, sanitized_sql_or_original, error_message).
+    """
+    if not sql or not sql.strip():
+        return False, "", "SQL query is empty."
+
+    cleaned = strip_markdown_fences(sql)
+    # Strip a single trailing semicolon
+    cleaned = re.sub(r";\s*$", "", cleaned).strip()
+    if not cleaned:
+        return False, "", "SQL query is empty."
+
+    scanned = _strip_sql_strings_and_comments(cleaned)
+
+    # Reject multiple statements
+    if ";" in scanned:
+        return False, cleaned, "Multiple SQL statements are not allowed."
+
+    # Reject forbidden write/DDL/admin keywords
+    tokens = set(re.findall(r"\b[A-Za-z_]+\b", scanned.upper()))
+    found_forbidden = sorted(tokens & FORBIDDEN_SQL_KEYWORDS)
+    if found_forbidden:
+        return False, cleaned, f"Forbidden SQL keyword(s) detected: {', '.join(found_forbidden)}."
+
+    # Must start with SELECT or WITH
+    first_token_match = re.match(r"^\s*([A-Za-z_]+)", scanned)
+    if not first_token_match or first_token_match.group(1).upper() not in {"SELECT", "WITH"}:
+        return False, cleaned, "Only single SELECT or WITH (CTE) statements are allowed."
+
+    return True, cleaned, ""
+
+
+def ensure_limit(sql: str, default_limit: int = DEFAULT_ROW_LIMIT) -> str:
+    """Append LIMIT <default_limit> if the outer query has no LIMIT clause."""
+    scanned = _strip_sql_strings_and_comments(sql).upper()
+    # Check if LIMIT appears outside parenthesized subqueries (heuristic: depth 0)
+    depth = 0
+    outer_tokens: list[str] = []
+    i = 0
+    while i < len(scanned):
+        ch = scanned[i]
+        if ch == "(":
+            depth += 1
+            i += 1
+        elif ch == ")":
+            depth = max(0, depth - 1)
+            i += 1
+        elif depth == 0:
+            outer_tokens.append(ch)
+            i += 1
+        else:
+            i += 1
+    outer_sql = "".join(outer_tokens)
+    if re.search(r"\bLIMIT\b", outer_sql):
+        return sql
+    return f"{sql}\nLIMIT {int(default_limit)}"
+
+
+def load_csvs_to_sqlite(
+    csv_sources: dict[str, bytes | Path],
+    db_path: Path | str,
+    max_bytes: int = MAX_UPLOAD_BYTES,
+) -> dict[str, Any]:
+    """Load CSV files/bytes into SQLite with sanitized table & column names.
+
+    Returns metadata dict including dataset_hash and per-table row counts.
+    """
+    db_path = Path(db_path)
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    hasher = hashlib.sha256()
+    tables_info: dict[str, Any] = {}
+
+    if db_path.exists():
+        db_path.unlink()
+
+    conn = sqlite3.connect(db_path)
+    try:
+        with conn:
+            for raw_name, source in sorted(csv_sources.items()):
+                table_name = sanitize_identifier(Path(raw_name).stem)
+                if isinstance(source, Path):
+                    raw_bytes = source.read_bytes()
+                else:
+                    raw_bytes = source
+
+                if len(raw_bytes) > max_bytes:
+                    raise ValueError(
+                        f"File {raw_name!r} exceeds max upload size of {max_bytes // (1024 * 1024)} MB."
+                    )
+
+                df = pd.read_csv(io.BytesIO(raw_bytes))
+                df.columns = [sanitize_identifier(str(c)) for c in df.columns]
+                # Deduplicate column names if sanitization caused collisions
+                seen: dict[str, int] = {}
+                new_cols: list[str] = []
+                for col in df.columns:
+                    if col in seen:
+                        seen[col] += 1
+                        new_cols.append(f"{col}_{seen[col]}")
+                    else:
+                        seen[col] = 0
+                        new_cols.append(col)
+                df.columns = new_cols
+
+                df.to_sql(table_name, conn, if_exists="replace", index=False)
+                hasher.update(table_name.encode("utf-8"))
+                hasher.update(raw_bytes)
+                tables_info[table_name] = {
+                    "rows": int(len(df)),
+                    "columns": list(df.columns),
+                }
+    finally:
+        conn.close()
+
+    return {
+        "dataset_hash": hasher.hexdigest()[:16],
+        "tables": tables_info,
+    }
+
+
+def get_database_schema(db_path: Path | str, sample_rows: int = 2, max_str_len: int = 40) -> dict[str, Any]:
+    """Inspect SQLite schema and return compact schema + truncated untrusted sample rows."""
+    db_path = Path(db_path)
+    if not db_path.exists():
+        return {"tables": {}}
+
+    schema: dict[str, Any] = {"tables": {}}
+    uri = f"file:{db_path.resolve().as_posix()}?mode=ro"
+    conn = sqlite3.connect(uri, uri=True)
+    try:
+        tables = [
+            row[0]
+            for row in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name"
+            ).fetchall()
+        ]
+        for tbl in tables:
+            cols_info = conn.execute(f'PRAGMA table_info("{tbl}")').fetchall()
+            columns = [{"name": r[1], "type": r[2] or "TEXT"} for r in cols_info]
+            row_count = conn.execute(f'SELECT COUNT(*) FROM "{tbl}"').fetchone()[0]
+            raw_samples = conn.execute(f'SELECT * FROM "{tbl}" LIMIT ?', (sample_rows,)).fetchall()
+            col_names = [c["name"] for c in columns]
+            samples = []
+            for row in raw_samples:
+                sample_dict: dict[str, Any] = {}
+                for k, v in zip(col_names, row):
+                    if isinstance(v, str) and len(v) > max_str_len:
+                        sample_dict[k] = v[:max_str_len] + "..."
+                    else:
+                        sample_dict[k] = v
+                samples.append(sample_dict)
+
+            one_liner = f"{tbl}(" + ", ".join(f"{c['name']} {c['type']}" for c in columns) + ")"
+            schema["tables"][tbl] = {
+                "columns": columns,
+                "row_count": int(row_count),
+                "sample_rows": samples,
+                "one_liner": one_liner,
+            }
+    finally:
+        conn.close()
+    return schema
+
+
+def load_and_validate_semantic_yaml(
+    yaml_text: str,
+    available_tables: set[str] | None = None,
+) -> tuple[SemanticConfig, str]:
+    """Parse and validate metrics.yaml schema and SQL sanity."""
+    try:
+        raw = yaml.safe_load(yaml_text)
+    except yaml.YAMLError as exc:
+        raise ValueError(f"Invalid YAML syntax: {exc}") from exc
+
+    if not isinstance(raw, dict):
+        raise ValueError("Semantic YAML must be a mapping at top level.")
+
+    try:
+        config = SemanticConfig.model_validate(raw)
+    except ValidationError as exc:
+        raise ValueError(f"Semantic schema validation failed: {exc}") from exc
+
+    for metric_name, metric in config.metrics.items():
+        ok, _, err = validate_sql_safety(metric.sql_template)
+        if not ok:
+            raise ValueError(f"Metric '{metric_name}' sql_template invalid: {err}")
+
+        expr_scanned = _strip_sql_strings_and_comments(metric.sql_expression)
+        if ";" in expr_scanned:
+            raise ValueError(f"Metric '{metric_name}' sql_expression must not contain ';'.")
+        expr_tokens = set(re.findall(r"\b[A-Za-z_]+\b", expr_scanned.upper()))
+        bad_expr = sorted(expr_tokens & FORBIDDEN_SQL_KEYWORDS)
+        if bad_expr:
+            raise ValueError(
+                f"Metric '{metric_name}' sql_expression contains forbidden keyword(s): {', '.join(bad_expr)}"
+            )
+
+        if available_tables is not None:
+            for tbl in metric.tables:
+                if tbl not in available_tables:
+                    raise ValueError(
+                        f"Metric '{metric_name}' references unknown table '{tbl}'."
+                    )
+
+    if available_tables is not None:
+        for join in config.joins:
+            if join.left_table not in available_tables or join.right_table not in available_tables:
+                raise ValueError(
+                    f"Join {join.left_table}->{join.right_table} references unknown table."
+                )
+
+    config_hash = hashlib.sha256(yaml_text.encode("utf-8")).hexdigest()[:16]
+    return config, config_hash
+
+
+def _normalize_text(text: str) -> str:
+    return re.sub(r"\s+", " ", re.sub(r"[^\w\s]", " ", text.lower())).strip()
+
+
+_GROUPING_OR_FILTER_HINTS = (
+    " by ",
+    " per ",
+    " each ",
+    " over time",
+    " monthly",
+    " weekly",
+    " daily",
+    " trend",
+    " breakdown",
+    " top ",
+    " bottom ",
+    " compare",
+    " vs ",
+    " versus ",
+    " city",
+    " category",
+    " segment",
+    " month",
+    " customer ",
+    " where ",
+    " only ",
+    " for ",
+    " in ",
+)
+
+
+def match_tier0_metric(
+    question: str,
+    config: SemanticConfig,
+) -> tuple[str, MetricDefinition] | None:
+    """Match a simple metric question to a Tier 0 sql_template using synonyms."""
+    norm_q = _normalize_text(question)
+    if not norm_q:
+        return None
+
+    padded_q = f" {norm_q} "
+    # Do not route to ungrouped Tier 0 template if user asks for grouping/filtering/time breakdown
+    if any(hint in padded_q for hint in _GROUPING_OR_FILTER_HINTS):
+        return None
+
+    best_match: tuple[int, str, MetricDefinition] | None = None
+    for name, metric in config.metrics.items():
+        candidates = [name.replace("_", " ")] + list(metric.synonyms)
+        for syn in candidates:
+            norm_syn = _normalize_text(syn)
+            if not norm_syn:
+                continue
+            if norm_q == norm_syn or f" {norm_syn} " in padded_q:
+                score = len(norm_syn)
+                if best_match is None or score > best_match[0]:
+                    best_match = (score, name, metric)
+
+    if best_match is None:
+        return None
+    return best_match[1], best_match[2]
+
+
+_STOP_WORDS = {
+    "a", "an", "the", "is", "are", "was", "were", "what", "which", "who",
+    "how", "many", "much", "show", "me", "give", "get", "by", "per", "for",
+    "of", "in", "on", "to", "from", "with", "at", "our", "my", "all", "and", "or",
+}
+
+
+def select_relevant_metrics(
+    question: str,
+    config: SemanticConfig,
+) -> dict[str, MetricDefinition]:
+    """Select only metric definitions relevant to the question for compact prompting."""
+    norm_q = _normalize_text(question)
+    q_words = set(norm_q.split()) - _STOP_WORDS
+    relevant: dict[str, MetricDefinition] = {}
+
+    for name, metric in config.metrics.items():
+        haystack = _normalize_text(
+            " ".join([name.replace("_", " ")] + metric.synonyms)
+        )
+        h_words = set(haystack.split()) - _STOP_WORDS
+        if any(syn and _normalize_text(syn) in norm_q for syn in metric.synonyms):
+            relevant[name] = metric
+        elif q_words & h_words:
+            relevant[name] = metric
+
+    # Also include net_revenue/order_count if AOV is relevant (dependency clarity)
+    if "aov" in relevant:
+        for dep in ("net_revenue", "order_count"):
+            if dep in config.metrics and dep not in relevant:
+                relevant[dep] = config.metrics[dep]
+
+    return relevant or dict(config.metrics)
+
+
+def _heuristic_sql_checks(sql: str, config: SemanticConfig | None) -> list[str]:
+    """Run non-blocking heuristic checks (clearly labeled heuristic, not formal proof)."""
+    warnings: list[str] = []
+    upper = _strip_sql_strings_and_comments(sql).upper()
+
+    # HEURISTIC: join double-counting check
+    if " JOIN " in upper and "SUM(" in upper and "DISTINCT" not in upper:
+        warnings.append(
+            "HEURISTIC: Query joins tables with SUM() without DISTINCT; verify no 1-to-many double-counting."
+        )
+
+    # HEURISTIC: metric-definition compliance check (cancelled orders & NULLs)
+    if config and ("AMOUNT" in upper or "REVENUE" in upper) and "STATUS" not in upper:
+        warnings.append(
+            "HEURISTIC: Query references amount/revenue without filtering or checking order status (cancelled orders rule)."
+        )
+
+    return warnings
+
+
+def _check_declared_joins(sql: str, config: SemanticConfig | None) -> str | None:
+    """Deterministically verify that any JOIN ON clause uses declared join relationships."""
+    if not config or not config.joins:
+        return None
+    scanned = _strip_sql_strings_and_comments(sql)
+    if not re.search(r"\bJOIN\b", scanned, re.IGNORECASE):
+        return None
+
+    # Allow if at least one declared join key pair appears in ON clause
+    on_clauses = re.findall(
+        r"\bJOIN\b\s+([A-Za-z_][A-Za-z0-9_]*)(?:\s+(?:AS\s+)?[A-Za-z_][A-Za-z0-9_]*)?\s+ON\s+(.+?)(?=\bWHERE\b|\bGROUP\b|\bORDER\b|\bLIMIT\b|\bJOIN\b|$)",
+        scanned,
+        re.IGNORECASE | re.DOTALL,
+    )
+    if not on_clauses:
+        return None
+
+    declared_pairs = {
+        (j.left_key.lower(), j.right_key.lower()) for j in config.joins
+    } | {
+        (j.right_key.lower(), j.left_key.lower()) for j in config.joins
+    }
+    for _, on_expr in on_clauses:
+        eq_matches = re.findall(
+            r"([A-Za-z_][A-Za-z0-9_]*)\.([A-Za-z_][A-Za-z0-9_]*)\s*=\s*([A-Za-z_][A-Za-z0-9_]*)\.([A-Za-z_][A-Za-z0-9_]*)",
+            on_expr,
+        )
+        if eq_matches:
+            for _, col1, _, col2 in eq_matches:
+                if (col1.lower(), col2.lower()) not in declared_pairs:
+                    return f"Undeclared join condition on ({col1} = {col2})."
+    return None
+
+
+def execute_readonly_sql(
+    db_path: Path | str,
+    sql: str,
+    semantic_config: SemanticConfig | None = None,
+    timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS,
+    row_limit: int = DEFAULT_ROW_LIMIT,
+) -> ExecutionResult:
+    """Validate, EXPLAIN, and execute a read-only SQL query against SQLite."""
+    t0 = time.perf_counter()
+    db_path = Path(db_path)
+    if not db_path.exists():
+        return ExecutionResult(ok=False, sql=sql, error="Database file not found.")
+
+    ok, cleaned_sql, err = validate_sql_safety(sql)
+    if not ok:
+        return ExecutionResult(
+            ok=False,
+            sql=cleaned_sql or sql,
+            error=err,
+            latency_ms=round((time.perf_counter() - t0) * 1000, 2),
+        )
+
+    final_sql = ensure_limit(cleaned_sql, default_limit=row_limit)
+
+    join_err = _check_declared_joins(final_sql, semantic_config)
+    if join_err:
+        return ExecutionResult(
+            ok=False,
+            sql=final_sql,
+            error=join_err,
+            latency_ms=round((time.perf_counter() - t0) * 1000, 2),
+        )
+
+    warnings = _heuristic_sql_checks(final_sql, semantic_config)
+
+    def _authorizer(action: int, arg1: Any, arg2: Any, db_name: Any, trigger: Any) -> int:
+        if action in ALLOWED_SQLITE_ACTIONS:
+            return sqlite3.SQLITE_OK
+        return sqlite3.SQLITE_DENY
+
+    uri = f"file:{db_path.resolve().as_posix()}?mode=ro"
+    try:
+        conn = sqlite3.connect(uri, uri=True, check_same_thread=False)
+    except sqlite3.Error as exc:
+        return ExecutionResult(
+            ok=False,
+            sql=final_sql,
+            error=f"Database connection error: {exc}",
+            latency_ms=round((time.perf_counter() - t0) * 1000, 2),
+        )
+
+    try:
+        start_exec = time.monotonic()
+
+        def _progress_handler() -> int:
+            if (time.monotonic() - start_exec) > timeout_seconds:
+                return 1
+            return 0
+
+        conn.set_progress_handler(_progress_handler, 5000)
+        conn.set_authorizer(_authorizer)
+
+        # Deterministic EXPLAIN check (validates tables, columns, syntax)
+        conn.execute(f"EXPLAIN {final_sql}")
+
+        cursor = conn.execute(final_sql)
+        columns = [desc[0] for desc in (cursor.description or [])]
+        fetched = cursor.fetchmany(row_limit)
+        rows = [dict(zip(columns, r)) for r in fetched]
+
+        null_counts = {
+            col: sum(1 for row in rows if row.get(col) is None)
+            for col in columns
+        }
+        latency_ms = round((time.perf_counter() - t0) * 1000, 2)
+        return ExecutionResult(
+            ok=True,
+            sql=final_sql,
+            rows=rows,
+            columns=columns,
+            row_count=len(rows),
+            null_counts=null_counts,
+            latency_ms=latency_ms,
+            warnings=warnings,
+        )
+    except sqlite3.OperationalError as exc:
+        msg = str(exc)
+        if "interrupted" in msg.lower():
+            msg = f"Query exceeded timeout of {timeout_seconds}s."
+        return ExecutionResult(
+            ok=False,
+            sql=final_sql,
+            error=msg,
+            latency_ms=round((time.perf_counter() - t0) * 1000, 2),
+            warnings=warnings,
+        )
+    except sqlite3.Error as exc:
+        return ExecutionResult(
+            ok=False,
+            sql=final_sql,
+            error=str(exc),
+            latency_ms=round((time.perf_counter() - t0) * 1000, 2),
+            warnings=warnings,
+        )
+    finally:
+        conn.close()
+
+
+def _is_date_column(series: pd.Series, col_name: str) -> bool:
+    if pd.api.types.is_datetime64_any_dtype(series):
+        return True
+    name_lower = col_name.lower()
+    if any(k in name_lower for k in ("date", "month", "week", "day", "year")):
+        sample = series.dropna().astype(str).head(5)
+        if not sample.empty and sample.str.match(r"^\d{4}-\d{2}").all():
+            return True
+    return False
+
+
+def choose_chart_spec(df: pd.DataFrame) -> dict[str, Any]:
+    """Deterministically choose chart type and columns from a result DataFrame."""
+    if df is None or df.empty or len(df) < 2:
+        return {"type": "table"}
+
+    numeric_cols = [
+        c for c in df.columns
+        if pd.api.types.is_numeric_dtype(df[c]) and not df[c].dropna().empty
+    ]
+    date_cols = [c for c in df.columns if _is_date_column(df[c], str(c))]
+    cat_cols = [
+        c for c in df.columns
+        if c not in numeric_cols and c not in date_cols and not df[c].dropna().empty
+    ]
+
+    if date_cols and numeric_cols:
+        return {"type": "line", "x": date_cols[0], "y": numeric_cols[0]}
+    if cat_cols and numeric_cols:
+        return {"type": "bar", "x": cat_cols[0], "y": numeric_cols[0]}
+    if len(numeric_cols) >= 2:
+        return {"type": "scatter", "x": numeric_cols[0], "y": numeric_cols[1]}
+    return {"type": "table"}
+
+
+def build_plotly_figure(df: pd.DataFrame, chart_spec: dict[str, Any]) -> go.Figure | None:
+    """Build a Plotly figure if chart_spec is valid for df, else return None."""
+    chart_type = chart_spec.get("type", "table")
+    if chart_type == "table" or df is None or df.empty:
+        return None
+
+    x_col = chart_spec.get("x")
+    y_col = chart_spec.get("y")
+    if not x_col or not y_col or x_col not in df.columns or y_col not in df.columns:
+        return None
+
+    plot_df = df.dropna(subset=[x_col, y_col])
+    if plot_df.empty:
+        return None
+
+    if chart_type == "line":
+        fig = px.line(plot_df, x=x_col, y=y_col, markers=True, title=f"{y_col} over {x_col}")
+    elif chart_type == "bar":
+        fig = px.bar(plot_df, x=x_col, y=y_col, title=f"{y_col} by {x_col}")
+    elif chart_type == "scatter":
+        fig = px.scatter(plot_df, x=x_col, y=y_col, title=f"{y_col} vs {x_col}")
+    else:
+        return None
+
+    fig.update_layout(margin=dict(l=20, r=20, t=40, b=20))
+    return fig
+
+
+def generate_grounded_insight(df: pd.DataFrame, metric_used: str | None = None) -> str:
+    """Generate a deterministic insight stating only facts present in the returned rows."""
+    if df is None or df.empty:
+        return "Query returned 0 rows. No matching records were found for this filter."
+
+    prefix = f"[{metric_used}] " if metric_used else ""
+    if len(df) == 1 and len(df.columns) == 1:
+        col = df.columns[0]
+        val = df.iloc[0, 0]
+        if pd.isna(val):
+            return f"{prefix}{col} is NULL (no non-null values or division by zero)."
+        return f"{prefix}{col} is {val}."
+
+    if len(df) == 1:
+        parts = [
+            f"{col}={df.iloc[0][col]}"
+            for col in df.columns[:5]
+        ]
+        return f"{prefix}Returned 1 row: {', '.join(parts)}."
+
+    numeric_cols = [c for c in df.columns if pd.api.types.is_numeric_dtype(df[c]) and not df[c].dropna().empty]
+    label_cols = [c for c in df.columns if c not in numeric_cols]
+
+    if numeric_cols:
+        num_col = numeric_cols[0]
+        valid = df.dropna(subset=[num_col])
+        max_idx = valid[num_col].idxmax()
+        min_idx = valid[num_col].idxmin()
+        max_val = valid.loc[max_idx, num_col]
+        min_val = valid.loc[min_idx, num_col]
+        total_val = round(float(valid[num_col].sum()), 2)
+        if label_cols:
+            lbl = label_cols[0]
+            max_lbl = valid.loc[max_idx, lbl]
+            min_lbl = valid.loc[min_idx, lbl]
+            return (
+                f"{prefix}Returned {len(df)} rows. "
+                f"Highest {num_col}: {max_lbl} ({max_val}); lowest: {min_lbl} ({min_val}); sum: {total_val}."
+            )
+        return f"{prefix}Returned {len(df)} rows. {num_col} ranges from {min_val} to {max_val} (sum: {total_val})."
+
+    return f"{prefix}Returned {len(df)} rows across {len(df.columns)} column(s)."

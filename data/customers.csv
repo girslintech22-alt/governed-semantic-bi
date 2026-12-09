@@ -1,0 +1,19 @@
+customer_id,name,city,segment,signup_date
+1,Alice Chen,New York,Enterprise,2024-12-07
+2,Bob Patel,San Francisco,Consumer,2024-01-27
+3,Carol Smith,Chicago,Enterprise,2024-06-03
+4,David Garcia,Austin,Enterprise,2024-05-08
+5,Elena Kim,Seattle,Enterprise,2025-01-26
+6,Frank Nguyen,New York,Consumer,2024-12-26
+7,Grace Brown,San Francisco,Enterprise,2024-10-20
+8,Hector Jones,Chicago,SMB,2024-11-12
+9,Iris Miller,Austin,Enterprise,2024-01-31
+10,Jack Davis,Seattle,Enterprise,2024-03-02
+11,Kira Wilson,New York,Consumer,2024-05-13
+12,Liam Moore,San Francisco,Enterprise,2024-11-18
+13,Maya Taylor,Chicago,Enterprise,2024-10-28
+14,Noah Anderson,Austin,Consumer,2025-01-15
+15,Olivia Thomas,Seattle,Consumer,2025-01-08
+16,Paul Jackson,New York,Enterprise,2024-08-16
+17,Quinn White,San Francisco,Consumer,2024-08-31
+18,Rosa Harris,Chicago,Enterprise,2024-06-05

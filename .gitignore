@@ -1,0 +1,28 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+venv/
+.venv/
+env/
+
+# Secrets & local config
+.env
+.streamlit/secrets.toml
+
+# Local caches & databases
+*.db
+*.sqlite
+*.sqlite3
+.cache/
+cache/
+data/*.db
+
+# Testing & IDE
+.pytest_cache/
+.coverage
+htmlcov/
+.vscode/
+.idea/
