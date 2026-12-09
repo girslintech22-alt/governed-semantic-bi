@@ -76,7 +76,7 @@ Example MCP client configuration:
 ### Deterministic Controls (Hard Enforcement)
 - **Read-only SQLite connection:** Opened with `file:...?mode=ro` and `uri=True`.
 - **SQLite Authorizer (`set_authorizer`):** Allows only `SELECT`, `READ`, and `FUNCTION` actions; denies writes, DDL, `PRAGMA`, and `ATTACH`.
-- **SQL Gate (`validate_sql_safety`):** Strips markdown fences and trailing semicolon, rejects multi-statement `;`, rejects `FORBIDDEN_SQL_KEYWORDS`, and requires a single `SELECT` or `WITH` statement.
+- **SQL Gate (`validate_sql_safety`):** Uses **SQLGlot (`dialect="sqlite"`)** AST parsing to enforce a single `SELECT` or `WITH` statement, validate referenced tables/columns against the approved schema, inject `LIMIT 200` via AST, and reject DDL/DML/`PRAGMA`/`ATTACH` and multi-statement queries.
 - **Pre-execution `EXPLAIN QUERY PLAN`:** Catches missing tables/columns before running the query.
 - **Resource & Upload Caps:** Enforces `LIMIT 200` (`DEFAULT_ROW_LIMIT`), `2.0s` query timeout (`DEFAULT_TIMEOUT_SECONDS`), `5 MB` max CSV upload (`MAX_UPLOAD_BYTES`), and identifier sanitization.
 - **YAML Governance:** `load_and_validate_semantic_yaml` validates `metrics.yaml` via Pydantic and runs `validate_sql_safety` on every `sql_template` and `sql_expression`.
@@ -90,8 +90,12 @@ Example MCP client configuration:
 
 *Placeholder: add screenshots of the Ask, Dashboard, Semantic Layer, and Monitoring tabs after live verification.*
 
+## Documentation & Benchmarks
+
+- [Evaluation Report (`docs/EVAL.md`)](docs/EVAL.md) — Separate offline replay fixture results (34 questions) and live Gemini results.
+- [Architecture Decisions (`docs/DECISIONS.md`)](docs/DECISIONS.md) — Benchmarks and rationale for keeping SQLite (omitting DuckDB) and keeping our deterministic Python state machine (omitting LangGraph).
+
 ## Known Limitations
 
-- Uses local SQLite (`cache/app_bi.db` / `cache/bi_mcp.db`); not designed for concurrent multi-writer production databases.
-- SQL safety and join checks use regex/token scanning rather than a full SQL AST parser.
-- Live LLM queries require `GEMINI_API_KEY` and are subject to free-tier rate/daily limits (`GEMINI_RPM_LIMIT=10`, `GEMINI_DAILY_BUDGET=250`).
+- Uses per-session SQLite (`app_bi_<id>.db` in writable cache/temp dir); not designed for concurrent multi-writer production databases.
+- Live LLM queries require `GEMINI_API_KEY` and are subject to free-tier rate/daily limits (`GEMINI_RPM_LIMIT=10`, `GEMINI_DAILY_BUDGET=250`). Without keys, the app runs in degraded mode (Tier 0 governed templates and cached queries still work).

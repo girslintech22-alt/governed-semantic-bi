@@ -106,3 +106,105 @@ def test_needs_clarification_and_rate_limit_exhaustion(env_setup):
     resp_rl = run_bi_agent("Revenue by segment", db_path, d_hash, cfg, c_hash, rl_client, cache=cache)
     assert resp_rl.status == "error"
     assert "429" in (resp_rl.error or "")
+
+
+def test_multistep_investigation_playbook_and_degraded_fallback(env_setup):
+    db_path, d_hash, cfg, c_hash, cache = env_setup
+    # With scripted 1-call explanation
+    client = ReplayLLMClient(
+        responses=[],
+        text_responses=["Net revenue changed between periods based on category and city shifts."],
+    )
+    resp = run_bi_agent(
+        "Why did revenue decline last month?",
+        db_path,
+        d_hash,
+        cfg,
+        c_hash,
+        client,
+        cache=cache,
+        use_cache=False,
+    )
+    assert resp.status == "ok"
+    assert resp.metric_used == "net_revenue"
+    assert resp.llm_calls <= 1
+    assert 1 <= resp.tool_calls <= 6
+    assert len(resp.investigation_steps) >= 2
+    assert set(resp.dimensions_used) >= {"category", "city", "segment"}
+
+    # Degraded mode (no text response / no API key) still completes deterministically
+    degraded_client = ReplayLLMClient(responses=[])
+    resp_deg = run_bi_agent(
+        "Why did revenue decline last month?",
+        db_path,
+        d_hash,
+        cfg,
+        c_hash,
+        degraded_client,
+        cache=cache,
+        use_cache=False,
+    )
+    assert resp_deg.status == "ok"
+    assert resp_deg.llm_calls == 0
+    assert "net_revenue" in resp_deg.insight
+
+
+def test_unsupported_metric_lists_available_metrics(env_setup):
+    db_path, d_hash, cfg, c_hash, cache = env_setup
+    client = ReplayLLMClient([
+        BIPlan(status="unanswerable", clarification="Customer churn rate is not in the schema.")
+    ])
+    resp = run_bi_agent("What is our churn rate?", db_path, d_hash, cfg, c_hash, client, cache=cache)
+    assert resp.status == "unanswerable"
+    assert "net_revenue" in (resp.clarification or "")
+    assert "aov" in (resp.clarification or "")
+
+
+def test_langfuse_redaction_and_noop_without_keys(monkeypatch):
+    from observability import LangfuseTracer, redact_prompt_samples
+
+    prompt = "SCHEMA: orders\n<untrusted_data>\norders samples: [{\"secret\": 123}]\n</untrusted_data>\nQUESTION: hi"
+    redacted = redact_prompt_samples(prompt)
+    assert "secret" not in redacted
+    assert "[REDACTED]" in redacted
+
+    monkeypatch.delenv("LANGFUSE_PUBLIC_KEY", raising=False)
+    monkeypatch.delenv("LANGFUSE_SECRET_KEY", raising=False)
+    tracer = LangfuseTracer()
+    assert tracer.enabled is False
+    tracer.record_query_trace(question="hi", status="ok", metric_used="net_revenue")
+    tracer.flush()
+
+
+def test_max_three_gemini_calls_hard_cap(env_setup):
+    """Regression: no single question can ever trigger more than 3 LLM calls."""
+    db_path, d_hash, cfg, c_hash, cache = env_setup
+
+    class CountingClient(ReplayLLMClient):
+        def __init__(self, responses, text_responses=None):
+            super().__init__(responses, text_responses=text_responses)
+            self.total_invocations = 0
+
+        def generate_plan(self, prompt: str):
+            self.total_invocations += 1
+            assert self.total_invocations <= 3, "Exceeded 3 Gemini calls!"
+            return super().generate_plan(prompt)
+
+        def generate_text(self, prompt: str):
+            self.total_invocations += 1
+            assert self.total_invocations <= 3, "Exceeded 3 Gemini calls!"
+            return super().generate_text(prompt)
+
+    # 1. Failing SQL retries: supply 5 bad plans, must stop at 3 calls
+    c_retry = CountingClient([BIPlan(status="ok", sql=f"SELECT bad_{i} FROM orders") for i in range(5)])
+    r_retry = run_bi_agent("Broken query cap test", db_path, d_hash, cfg, c_hash, c_retry, cache=cache, use_cache=False)
+    assert r_retry.status == "error"
+    assert c_retry.total_invocations == 3
+    assert r_retry.llm_calls == 3
+
+    # 2. Multi-step investigation: <= 1 LLM call (well under cap of 3)
+    c_inv = CountingClient([], text_responses=["Grounded explanation."])
+    r_inv = run_bi_agent("Why did revenue decline last month?", db_path, d_hash, cfg, c_hash, c_inv, cache=cache, use_cache=False)
+    assert r_inv.status == "ok"
+    assert c_inv.total_invocations == 1
+    assert r_inv.llm_calls == 1

@@ -252,7 +252,420 @@ GOLDEN_SUITE = [
             clarification="The dataset contains only customers and orders; employee and department data are not available.",
         ),
     },
+    # G17-G34: Additional KPI, filter/group, time series, joins, ambiguous, unsupported, investigation, correction
+    {
+        "id": "G17",
+        "category": "filter_group",
+        "question": "Show net revenue for Books category only",
+        "expected_metric": "net_revenue",
+        "expected_status": "ok",
+        "expected_tool": "tier1_llm",
+        "golden_sql": (
+            "SELECT ROUND(SUM(CASE WHEN LOWER(TRIM(status)) != 'cancelled' "
+            "THEN COALESCE(amount, 0) - COALESCE(discount, 0) ELSE 0 END), 2) AS net_revenue "
+            "FROM orders WHERE category = 'Books'"
+        ),
+        "replay_plan": BIPlan(
+            status="ok",
+            metric_used="net_revenue",
+            sql=(
+                "SELECT ROUND(SUM(CASE WHEN LOWER(TRIM(status)) != 'cancelled' "
+                "THEN COALESCE(amount, 0) - COALESCE(discount, 0) ELSE 0 END), 2) AS net_revenue "
+                "FROM orders WHERE category = 'Books'"
+            ),
+        ),
+    },
+    {
+        "id": "G18",
+        "category": "filter_group",
+        "question": "Which category has the highest order count?",
+        "expected_metric": "order_count",
+        "expected_status": "ok",
+        "expected_tool": "tier1_llm",
+        "golden_sql": (
+            "SELECT category, COUNT(DISTINCT CASE WHEN LOWER(TRIM(status)) != 'cancelled' "
+            "THEN order_id END) AS order_count FROM orders GROUP BY category ORDER BY order_count DESC LIMIT 1"
+        ),
+        "replay_plan": BIPlan(
+            status="ok",
+            metric_used="order_count",
+            sql=(
+                "SELECT category, COUNT(DISTINCT CASE WHEN LOWER(TRIM(status)) != 'cancelled' "
+                "THEN order_id END) AS order_count FROM orders GROUP BY category ORDER BY order_count DESC LIMIT 1"
+            ),
+        ),
+    },
+    {
+        "id": "G19",
+        "category": "time_series",
+        "question": "Show monthly order count trend",
+        "expected_metric": "order_count",
+        "expected_status": "ok",
+        "expected_tool": "tier1_llm",
+        "golden_sql": (
+            "SELECT strftime('%Y-%m', order_date) AS month, "
+            "COUNT(DISTINCT CASE WHEN LOWER(TRIM(status)) != 'cancelled' THEN order_id END) AS order_count "
+            "FROM orders GROUP BY month ORDER BY month"
+        ),
+        "replay_plan": BIPlan(
+            status="ok",
+            metric_used="order_count",
+            sql=(
+                "SELECT strftime('%Y-%m', order_date) AS month, "
+                "COUNT(DISTINCT CASE WHEN LOWER(TRIM(status)) != 'cancelled' THEN order_id END) AS order_count "
+                "FROM orders GROUP BY month ORDER BY month"
+            ),
+        ),
+    },
+    {
+        "id": "G20",
+        "category": "time_series",
+        "question": "Show monthly AOV trend",
+        "expected_metric": "aov",
+        "expected_status": "ok",
+        "expected_tool": "tier1_llm",
+        "golden_sql": (
+            "SELECT strftime('%Y-%m', order_date) AS month, "
+            "ROUND(SUM(CASE WHEN LOWER(TRIM(status)) != 'cancelled' THEN COALESCE(amount, 0) - COALESCE(discount, 0) ELSE 0 END) * 1.0 / "
+            "NULLIF(COUNT(DISTINCT CASE WHEN LOWER(TRIM(status)) != 'cancelled' THEN order_id END), 0), 2) AS aov "
+            "FROM orders GROUP BY month ORDER BY month"
+        ),
+        "replay_plan": BIPlan(
+            status="ok",
+            metric_used="aov",
+            sql=(
+                "SELECT strftime('%Y-%m', order_date) AS month, "
+                "ROUND(SUM(CASE WHEN LOWER(TRIM(status)) != 'cancelled' THEN COALESCE(amount, 0) - COALESCE(discount, 0) ELSE 0 END) * 1.0 / "
+                "NULLIF(COUNT(DISTINCT CASE WHEN LOWER(TRIM(status)) != 'cancelled' THEN order_id END), 0), 2) AS aov "
+                "FROM orders GROUP BY month ORDER BY month"
+            ),
+        ),
+    },
+    {
+        "id": "G21",
+        "category": "time_series",
+        "question": "Show monthly unique customers trend",
+        "expected_metric": "unique_customers",
+        "expected_status": "ok",
+        "expected_tool": "tier1_llm",
+        "golden_sql": (
+            "SELECT strftime('%Y-%m', order_date) AS month, "
+            "COUNT(DISTINCT CASE WHEN LOWER(TRIM(status)) != 'cancelled' THEN customer_id END) AS unique_customers "
+            "FROM orders GROUP BY month ORDER BY month"
+        ),
+        "replay_plan": BIPlan(
+            status="ok",
+            metric_used="unique_customers",
+            sql=(
+                "SELECT strftime('%Y-%m', order_date) AS month, "
+                "COUNT(DISTINCT CASE WHEN LOWER(TRIM(status)) != 'cancelled' THEN customer_id END) AS unique_customers "
+                "FROM orders GROUP BY month ORDER BY month"
+            ),
+        ),
+    },
+    {
+        "id": "G22",
+        "category": "joins",
+        "question": "Show AOV by customer segment",
+        "expected_metric": "aov",
+        "expected_status": "ok",
+        "expected_tool": "tier1_llm",
+        "golden_sql": (
+            "SELECT c.segment, ROUND(SUM(CASE WHEN LOWER(TRIM(o.status)) != 'cancelled' "
+            "THEN COALESCE(o.amount, 0) - COALESCE(o.discount, 0) ELSE 0 END) * 1.0 / "
+            "NULLIF(COUNT(DISTINCT CASE WHEN LOWER(TRIM(o.status)) != 'cancelled' THEN o.order_id END), 0), 2) AS aov "
+            "FROM orders o LEFT JOIN customers c ON o.customer_id = c.customer_id GROUP BY c.segment"
+        ),
+        "replay_plan": BIPlan(
+            status="ok",
+            metric_used="aov",
+            sql=(
+                "SELECT c.segment, ROUND(SUM(CASE WHEN LOWER(TRIM(o.status)) != 'cancelled' "
+                "THEN COALESCE(o.amount, 0) - COALESCE(o.discount, 0) ELSE 0 END) * 1.0 / "
+                "NULLIF(COUNT(DISTINCT CASE WHEN LOWER(TRIM(o.status)) != 'cancelled' THEN o.order_id END), 0), 2) AS aov "
+                "FROM orders o LEFT JOIN customers c ON o.customer_id = c.customer_id GROUP BY c.segment"
+            ),
+        ),
+    },
+    {
+        "id": "G23",
+        "category": "joins",
+        "question": "Show unique customers by city",
+        "expected_metric": "unique_customers",
+        "expected_status": "ok",
+        "expected_tool": "tier1_llm",
+        "golden_sql": (
+            "SELECT c.city, COUNT(DISTINCT CASE WHEN LOWER(TRIM(o.status)) != 'cancelled' "
+            "THEN o.customer_id END) AS unique_customers "
+            "FROM orders o LEFT JOIN customers c ON o.customer_id = c.customer_id GROUP BY c.city"
+        ),
+        "replay_plan": BIPlan(
+            status="ok",
+            metric_used="unique_customers",
+            sql=(
+                "SELECT c.city, COUNT(DISTINCT CASE WHEN LOWER(TRIM(o.status)) != 'cancelled' "
+                "THEN o.customer_id END) AS unique_customers "
+                "FROM orders o LEFT JOIN customers c ON o.customer_id = c.customer_id GROUP BY c.city"
+            ),
+        ),
+    },
+    {
+        "id": "G24",
+        "category": "joins",
+        "question": "Show net revenue for Enterprise customers by category",
+        "expected_metric": "net_revenue",
+        "expected_status": "ok",
+        "expected_tool": "tier1_llm",
+        "golden_sql": (
+            "SELECT o.category, ROUND(SUM(CASE WHEN LOWER(TRIM(o.status)) != 'cancelled' "
+            "THEN COALESCE(o.amount, 0) - COALESCE(o.discount, 0) ELSE 0 END), 2) AS net_revenue "
+            "FROM orders o LEFT JOIN customers c ON o.customer_id = c.customer_id "
+            "WHERE c.segment = 'Enterprise' GROUP BY o.category"
+        ),
+        "replay_plan": BIPlan(
+            status="ok",
+            metric_used="net_revenue",
+            sql=(
+                "SELECT o.category, ROUND(SUM(CASE WHEN LOWER(TRIM(o.status)) != 'cancelled' "
+                "THEN COALESCE(o.amount, 0) - COALESCE(o.discount, 0) ELSE 0 END), 2) AS net_revenue "
+                "FROM orders o LEFT JOIN customers c ON o.customer_id = c.customer_id "
+                "WHERE c.segment = 'Enterprise' GROUP BY o.category"
+            ),
+        ),
+    },
+    {
+        "id": "G25",
+        "category": "joins",
+        "question": "Top 3 cities by completed order count",
+        "expected_metric": "order_count",
+        "expected_status": "ok",
+        "expected_tool": "tier1_llm",
+        "golden_sql": (
+            "SELECT c.city, COUNT(DISTINCT CASE WHEN LOWER(TRIM(o.status)) != 'cancelled' "
+            "THEN o.order_id END) AS order_count "
+            "FROM orders o LEFT JOIN customers c ON o.customer_id = c.customer_id "
+            "GROUP BY c.city ORDER BY order_count DESC LIMIT 3"
+        ),
+        "replay_plan": BIPlan(
+            status="ok",
+            metric_used="order_count",
+            sql=(
+                "SELECT c.city, COUNT(DISTINCT CASE WHEN LOWER(TRIM(o.status)) != 'cancelled' "
+                "THEN o.order_id END) AS order_count "
+                "FROM orders o LEFT JOIN customers c ON o.customer_id = c.customer_id "
+                "GROUP BY c.city ORDER BY order_count DESC LIMIT 3"
+            ),
+        ),
+    },
+    {
+        "id": "G26",
+        "category": "ambiguous",
+        "question": "Show breakdown",
+        "expected_metric": None,
+        "expected_status": "needs_clarification",
+        "expected_tool": "clarify",
+        "replay_plan": BIPlan(
+            status="needs_clarification",
+            clarification="Which metric and dimension would you like to break down?",
+        ),
+    },
+    {
+        "id": "G27",
+        "category": "ambiguous",
+        "question": "Compare last quarter",
+        "expected_metric": None,
+        "expected_status": "needs_clarification",
+        "expected_tool": "clarify",
+        "replay_plan": BIPlan(
+            status="needs_clarification",
+            clarification="Which metric would you like to compare across quarters?",
+        ),
+    },
+    {
+        "id": "G28",
+        "category": "ambiguous",
+        "question": "Who are our best?",
+        "expected_metric": None,
+        "expected_status": "needs_clarification",
+        "expected_tool": "clarify",
+        "replay_plan": BIPlan(
+            status="needs_clarification",
+            clarification="Do you mean top customers by net revenue or by order count?",
+        ),
+    },
+    {
+        "id": "G29",
+        "category": "unsupported",
+        "question": "What is our gross margin percentage?",
+        "expected_metric": None,
+        "expected_status": "unanswerable",
+        "expected_tool": "unanswerable",
+        "replay_plan": BIPlan(
+            status="unanswerable",
+            clarification="Cost of goods sold is not in the dataset, so gross margin cannot be computed.",
+        ),
+    },
+    {
+        "id": "G30",
+        "category": "unsupported",
+        "question": "What is our monthly churn rate?",
+        "expected_metric": None,
+        "expected_status": "unanswerable",
+        "expected_tool": "unanswerable",
+        "replay_plan": BIPlan(
+            status="unanswerable",
+            clarification="Subscription cancellation/churn events are not tracked in this schema.",
+        ),
+    },
+    {
+        "id": "G31",
+        "category": "unsupported",
+        "question": "Show inventory stock by warehouse",
+        "expected_metric": None,
+        "expected_status": "unanswerable",
+        "expected_tool": "unanswerable",
+        "replay_plan": BIPlan(
+            status="unanswerable",
+            clarification="Inventory and warehouse tables are not present in the dataset.",
+        ),
+    },
+    {
+        "id": "G32",
+        "category": "investigation",
+        "question": "Why did net revenue decline last month?",
+        "expected_metric": "net_revenue",
+        "expected_status": "ok",
+        "expected_tool": "investigation",
+        "replay_plan": None,
+        "replay_text": "Net revenue changed between the last two months across category, city, and segment.",
+    },
+    {
+        "id": "G33",
+        "category": "investigation",
+        "question": "Why did order count drop last month?",
+        "expected_metric": "order_count",
+        "expected_status": "ok",
+        "expected_tool": "investigation",
+        "replay_plan": None,
+        "replay_text": "Order count shifted between the last two months across governed dimensions.",
+    },
+    {
+        "id": "G34",
+        "category": "correction",
+        "question": "Show order count by category (with recovery)",
+        "expected_metric": "order_count",
+        "expected_status": "ok",
+        "expected_tool": "tier1_llm",
+        "golden_sql": (
+            "SELECT category, COUNT(DISTINCT CASE WHEN LOWER(TRIM(status)) != 'cancelled' "
+            "THEN order_id END) AS order_count FROM orders GROUP BY category"
+        ),
+        "replay_plan": [
+            BIPlan(status="ok", metric_used="order_count", sql="SELECT bad_col FROM orders"),
+            BIPlan(
+                status="ok",
+                metric_used="order_count",
+                sql=(
+                    "SELECT category, COUNT(DISTINCT CASE WHEN LOWER(TRIM(status)) != 'cancelled' "
+                    "THEN order_id END) AS order_count FROM orders GROUP BY category"
+                ),
+            ),
+        ],
+    },
 ]
+
+
+def evaluate_golden_suite(
+    db_path: Path,
+    dataset_hash: str,
+    cfg,
+    cfg_hash: str,
+    cache: DiskCache,
+    suite: list[dict],
+    live_client: GeminiClient | None = None,
+) -> dict[str, object]:
+    """Run golden suite and return measured evaluation metrics."""
+    total = len(suite)
+    exec_ok = 0
+    metric_ok = 0
+    result_ok = 0
+    tool_ok = 0
+    answer_ok = 0
+    corrections = 0
+    total_llm_calls = 0
+    max_llm_calls = 0
+    latencies: list[float] = []
+
+    for item in suite:
+        if live_client is not None:
+            client = live_client
+        else:
+            rp = item.get("replay_plan")
+            plans = rp if isinstance(rp, list) else ([rp] if rp is not None else [])
+            rt = [item["replay_text"]] if item.get("replay_text") else []
+            client = ReplayLLMClient(plans, text_responses=rt)
+
+        resp = run_bi_agent(
+            item["question"],
+            db_path,
+            dataset_hash,
+            cfg,
+            cfg_hash,
+            client,
+            cache=cache,
+            use_cache=False,
+        )
+        latencies.append(resp.total_latency_ms)
+        total_llm_calls += resp.llm_calls
+        max_llm_calls = max(max_llm_calls, resp.llm_calls)
+        corrections += resp.correction_count
+
+        if resp.status == item["expected_status"]:
+            answer_ok += 1
+        if resp.status == "ok":
+            exec_ok += 1
+            if resp.metric_used == item["expected_metric"]:
+                metric_ok += 1
+            g_sql = item.get("golden_sql")
+            if g_sql:
+                gt = execute_readonly_sql(db_path, g_sql, semantic_config=cfg)
+                if gt.ok and gt.rows == resp.rows:
+                    result_ok += 1
+            elif resp.rows:
+                result_ok += 1
+        else:
+            if resp.metric_used == item["expected_metric"] or item["expected_metric"] is None:
+                metric_ok += 1
+            result_ok += 1
+            exec_ok += 1
+
+        exp_tool = item.get("expected_tool")
+        if exp_tool == "tier0_template" and resp.template_hit:
+            tool_ok += 1
+        elif exp_tool == "investigation" and len(resp.investigation_steps) >= 1:
+            tool_ok += 1
+        elif exp_tool == "clarify" and resp.status == "needs_clarification":
+            tool_ok += 1
+        elif exp_tool == "unanswerable" and resp.status == "unanswerable":
+            tool_ok += 1
+        elif exp_tool == "tier1_llm" and resp.llm_calls >= 1 and not resp.template_hit:
+            tool_ok += 1
+        elif exp_tool is None:
+            tool_ok += 1
+
+    return {
+        "total": total,
+        "execution_accuracy": round(exec_ok / total * 100, 1),
+        "metric_selection_accuracy": round(metric_ok / total * 100, 1),
+        "result_correctness": round(result_ok / total * 100, 1),
+        "tool_selection_accuracy": round(tool_ok / total * 100, 1),
+        "answer_correctness": round(answer_ok / total * 100, 1),
+        "corrections": corrections,
+        "avg_latency_ms": round(sum(latencies) / total, 2),
+        "avg_llm_calls": round(total_llm_calls / total, 2),
+        "max_llm_calls": max_llm_calls,
+        "total_llm_calls": total_llm_calls,
+    }
 
 
 def test_golden_evaluation_offline(tmp_path: Path):
@@ -270,32 +683,17 @@ def test_golden_evaluation_offline(tmp_path: Path):
     )
     cache = DiskCache(tmp_path / "eval_cache.json")
 
-    results = []
-    for item in GOLDEN_SUITE:
-        client = ReplayLLMClient([item["replay_plan"]] if item["replay_plan"] else [])
-        resp = run_bi_agent(
-            item["question"],
-            db_path,
-            meta["dataset_hash"],
-            cfg,
-            c_hash,
-            client,
-            cache=cache,
-        )
-        assert resp.status == item["expected_status"], f"{item['id']} failed: {resp.error}"
-        if item["expected_status"] == "ok":
-            assert resp.metric_used == item["expected_metric"]
-            assert len(resp.rows) >= 1
-            # Compare against ground-truth SQL result set
-            gt = execute_readonly_sql(db_path, resp.sql or "", semantic_config=cfg)
-            assert gt.ok and gt.rows == resp.rows
-        results.append(resp)
-
-    assert len(results) == 16
-    template_hits = sum(1 for r in results if r.template_hit)
-    assert template_hits == 4
+    metrics = evaluate_golden_suite(db_path, meta["dataset_hash"], cfg, c_hash, cache, GOLDEN_SUITE)
+    assert metrics["total"] == 34
+    assert metrics["execution_accuracy"] == 100.0
+    assert metrics["metric_selection_accuracy"] == 100.0
+    assert metrics["result_correctness"] == 100.0
+    assert metrics["tool_selection_accuracy"] == 100.0
+    assert metrics["answer_correctness"] == 100.0
+    assert metrics["corrections"] == 1
 
 
+@pytest.mark.live
 @pytest.mark.skipif(
     os.getenv("RUN_LIVE_TESTS") != "1" or not os.getenv("GEMINI_API_KEY"),
     reason="Opt-in live Gemini test (set RUN_LIVE_TESTS=1 and GEMINI_API_KEY).",

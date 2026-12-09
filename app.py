@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import os
-import tempfile
 import uuid
 from pathlib import Path
 from typing import Any
@@ -23,12 +22,15 @@ from agent import (
 from engine import (
     build_plotly_figure,
     check_metric_schema_compatibility,
+    cleanup_stale_session_dbs,
     generate_example_questions,
     humanize_label,
     load_and_validate_semantic_yaml,
     load_csvs_to_sqlite,
     match_tier0_metric,
+    resolve_writable_cache_dir,
 )
+from observability import LangfuseTracer
 
 load_dotenv()
 
@@ -39,17 +41,7 @@ CI_BADGE_URL = f"{GITHUB_REPO_URL}/actions/workflows/tests.yml/badge.svg"
 
 def _resolve_cache_dir() -> Path:
     """Use local cache/ when writable, otherwise fall back to OS temp directory."""
-    preferred = ROOT_DIR / "cache"
-    try:
-        preferred.mkdir(parents=True, exist_ok=True)
-        probe = preferred / ".write_test"
-        probe.write_text("ok", encoding="utf-8")
-        probe.unlink(missing_ok=True)
-        return preferred
-    except OSError:
-        fallback = Path(tempfile.gettempdir()) / "governed_bi_cache"
-        fallback.mkdir(parents=True, exist_ok=True)
-        return fallback
+    return resolve_writable_cache_dir(ROOT_DIR / "cache")
 
 
 def _get_secret(key: str, default: str = "") -> str:
@@ -80,10 +72,11 @@ def _get_session_db_path() -> Path:
 
 def _init_session_state() -> None:
     db_path = _get_session_db_path()
+    cleanup_stale_session_dbs(CACHE_DIR, keep_path=db_path)
     if "metrics_yaml" not in st.session_state:
         st.session_state["metrics_yaml"] = DEFAULT_METRICS_PATH.read_text(encoding="utf-8")
 
-    if "dataset_meta" not in st.session_state:
+    if "dataset_meta" not in st.session_state or not db_path.exists():
         meta = load_csvs_to_sqlite(
             {
                 "customers.csv": ROOT_DIR / "data" / "customers.csv",
@@ -200,6 +193,11 @@ def _execute_question(
                 status.update(label="Degraded mode: LLM unavailable", state="complete")
             else:
                 try:
+                    tracer = LangfuseTracer(
+                        public_key=_get_secret("LANGFUSE_PUBLIC_KEY"),
+                        secret_key=_get_secret("LANGFUSE_SECRET_KEY"),
+                        host=_get_secret("LANGFUSE_HOST") or _get_secret("LANGFUSE_BASE_URL"),
+                    )
                     resp = run_bi_agent(
                         question=question,
                         db_path=db_path,
@@ -208,11 +206,14 @@ def _execute_question(
                         semantic_config_hash=c_hash,
                         llm_client=llm_client,
                         cache=disk_cache,
+                        tracer=tracer,
                     )
                     if resp.status == "ok":
                         st.session_state["session_cache"][s_key] = resp
                     for step in resp.trace:
-                        status.write(f"Attempt {step.attempt} ({step.tier}): {step.status} — {step.observation}")
+                        status.write(
+                            f"Attempt {step.attempt} ({step.tier}): {step.status} — {step.observation}"
+                        )
                     status.update(
                         label=f"Completed via {_answered_via(resp)}",
                         state="complete" if resp.status != "error" else "error",
@@ -357,9 +358,7 @@ def main() -> None:
         f"| Dataset Hash: `{meta['dataset_hash']}`"
     )
 
-    tab_ask, tab_dash, tab_yaml, tab_mon = st.tabs(
-        ["Ask", "Dashboard", "Semantic Layer", "Monitoring"]
-    )
+    tab_ask, tab_dash, tab_yaml, tab_mon = st.tabs(["Ask", "Dashboard", "Semantic Layer", "Monitoring"])
 
     # --- Tab 1: Ask ---
     with tab_ask:
@@ -405,14 +404,21 @@ def main() -> None:
                 is_governed = bool(
                     resp.metric_used and resp.metric_used in st.session_state["semantic_cfg"].metrics
                 )
-                metric_badge = f"`{resp.metric_used}` (governed)" if is_governed else f"`{resp.metric_used or 'custom'}`"
+                metric_badge = (
+                    f"`{resp.metric_used}` (governed)" if is_governed else f"`{resp.metric_used or 'custom'}`"
+                )
+                dim_badge = (
+                    " | Dimensions: " + ", ".join(f"`{d}`" for d in resp.dimensions_used)
+                    if resp.dimensions_used
+                    else ""
+                )
 
                 if len(resp.rows) == 1:
                     st.metric(label=label, value=val_str)
                 st.success(f"**Grounded Insight:** {resp.insight}")
 
                 st.caption(
-                    f"Metric: {metric_badge} | "
+                    f"Metric: {metric_badge}{dim_badge} | "
                     f"Answered via: **{via}** | "
                     f"Gemini calls: `{resp.llm_calls}` | "
                     f"Latency: `{resp.total_latency_ms} ms`"
@@ -466,6 +472,12 @@ def main() -> None:
                         "Heuristic (declared-join check, `COUNT(DISTINCT)` double-counting check, truncated sample rows)."
                     )
 
+            if resp.investigation_steps:
+                with st.expander("Investigation Steps", expanded=False):
+                    st.dataframe(
+                        pd.DataFrame(resp.investigation_steps), use_container_width=True, hide_index=True
+                    )
+
             if resp.trace:
                 with st.expander("Execution Trace", expanded=False):
                     trace_rows = [
@@ -490,7 +502,9 @@ def main() -> None:
             for idx, item in enumerate(reversed(hist_list[-10:])):
                 via_lbl = _answered_via(item)
                 h_col1, h_col2 = st.columns([4, 1])
-                h_col1.caption(f"**[{via_lbl}]** {item.question} (`{item.status}`, {item.total_latency_ms} ms)")
+                h_col1.caption(
+                    f"**[{via_lbl}]** {item.question} (`{item.status}`, {item.total_latency_ms} ms)"
+                )
                 if h_col2.button("Re-run", key=f"hist_rerun_{idx}", use_container_width=True):
                     st.session_state["question_input"] = item.question
                     _execute_question(item.question, db_path, llm_client, disk_cache, degraded_reason)
@@ -538,7 +552,9 @@ def main() -> None:
         st.subheader("Observability & Monitoring")
         hist: list[AgentResponse] = st.session_state["history"]
         if not hist:
-            st.info("No queries executed in this session yet. Run a question in the **Ask** tab to view metrics.")
+            st.info(
+                "No queries executed in this session yet. Run a question in the **Ask** tab to view metrics."
+            )
         else:
             total_q = len(hist)
             successes = sum(1 for r in hist if r.status == "ok")
@@ -558,12 +574,18 @@ def main() -> None:
             m_cols[3].metric("Cache / Template", f"{cache_hits} / {template_hits}")
             m_cols[4].metric("Avg Agent / SQL ms", f"{avg_agent_ms} / {avg_sql_ms}")
 
+        lf_enabled = bool(_get_secret("LANGFUSE_PUBLIC_KEY") and _get_secret("LANGFUSE_SECRET_KEY"))
+        st.caption(
+            f"Observability (Langfuse): **{'Enabled (redacted)' if lf_enabled else 'Disabled (no keys)'}** | "
+            "Offline Eval Baseline: **34/34 golden questions (100% execution & result correctness)**"
+        )
+
     # --- Custom Footer ---
     st.divider()
     st.markdown(
         f"[GitHub Repository]({GITHUB_REPO_URL}) · "
         f"[![Tests]({CI_BADGE_URL})]({GITHUB_REPO_URL}/actions/workflows/tests.yml) · "
-        "Offline eval: 34 passed, 1 skipped (16/16 golden suite; 0 LLM calls for Tier 0/Cache, 1 call for Tier 1) · "
+        "Offline eval: 34/34 golden suite (SQLGlot AST + SQLite read-only) · "
         "*Privacy: schema, up to 2 truncated sample rows, and your question are sent to Gemini on Tier 1 queries.*",
     )
 

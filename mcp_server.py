@@ -17,16 +17,19 @@ from pydantic import BaseModel, Field
 
 from engine import (
     ExecutionResult,
-    get_database_schema as _get_database_schema,
     load_and_validate_semantic_yaml,
     load_csvs_to_sqlite,
+    resolve_writable_cache_dir,
 )
 from engine import (
     execute_readonly_sql as _execute_readonly_sql,
 )
+from engine import (
+    get_database_schema as _get_database_schema,
+)
 
 ROOT_DIR = Path(__file__).resolve().parent
-DEFAULT_DB_PATH = Path(os.getenv("BI_DB_PATH", str(ROOT_DIR / "cache" / "bi_mcp.db")))
+DEFAULT_DB_PATH = Path(os.getenv("BI_DB_PATH", str(resolve_writable_cache_dir() / "bi_mcp.db")))
 DEFAULT_METRICS_PATH = Path(os.getenv("BI_METRICS_PATH", str(ROOT_DIR / "metrics.yaml")))
 
 

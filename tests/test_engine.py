@@ -1,13 +1,11 @@
 """Tests for deterministic SQL safety, SQLite execution, CSV uploads, and charts."""
 
-import sqlite3
 from pathlib import Path
 
 import pandas as pd
 import pytest
 
 from engine import (
-    MAX_UPLOAD_BYTES,
     build_plotly_figure,
     choose_chart_spec,
     ensure_limit,
@@ -17,7 +15,6 @@ from engine import (
     load_and_validate_semantic_yaml,
     load_csvs_to_sqlite,
     sanitize_identifier,
-    strip_markdown_fences,
     validate_sql_safety,
 )
 
@@ -154,38 +151,58 @@ def test_chart_selection_and_invalid_chart_fallback():
 def test_mcp_server_in_process_tools(sample_db: Path):
     import anyio
     from mcp.client import Client
+
     from mcp_server import create_mcp_server
 
     server = create_mcp_server(db_path=sample_db, metrics_path=ROOT / "metrics.yaml")
 
     async def _exercise():
-        async with Client(server) as client:
-            tools_res = await client.list_tools()
-            tool_names = {t.name for t in tools_res.tools}
-            assert tool_names == {
-                "get_database_schema",
-                "get_semantic_metrics",
-                "execute_readonly_sql",
-            }
+        with anyio.fail_after(15):
+            async with Client(server) as client:
+                tools_res = await client.list_tools()
+                tool_names = {t.name for t in tools_res.tools}
+                assert tool_names == {
+                    "get_database_schema",
+                    "get_semantic_metrics",
+                    "execute_readonly_sql",
+                }
 
-            schema_res = await client.call_tool("get_database_schema", {"sample_rows": 1})
-            assert not schema_res.is_error
+                schema_res = await client.call_tool("get_database_schema", {"sample_rows": 1})
+                assert not schema_res.is_error
 
-            metrics_res = await client.call_tool("get_semantic_metrics", {})
-            assert not metrics_res.is_error
+                metrics_res = await client.call_tool("get_semantic_metrics", {})
+                assert not metrics_res.is_error
 
-            sql_ok = await client.call_tool(
-                "execute_readonly_sql",
-                {"sql": "SELECT COUNT(*) AS cnt FROM orders"},
-            )
-            assert not sql_ok.is_error
-            assert "cnt" in str(sql_ok.content)
+                sql_ok = await client.call_tool(
+                    "execute_readonly_sql",
+                    {"sql": "SELECT COUNT(*) AS cnt FROM orders"},
+                )
+                assert not sql_ok.is_error
+                assert "cnt" in str(sql_ok.content)
 
-            sql_bad = await client.call_tool(
-                "execute_readonly_sql",
-                {"sql": "DROP TABLE orders"},
-            )
-            assert "Forbidden" in str(sql_bad.content) or sql_bad.is_error
+                sql_bad = await client.call_tool(
+                    "execute_readonly_sql",
+                    {"sql": "DROP TABLE orders"},
+                )
+                assert "Forbidden" in str(sql_bad.content) or sql_bad.is_error
+
+                sql_pragma = await client.call_tool(
+                    "execute_readonly_sql",
+                    {"sql": "PRAGMA table_info(orders)"},
+                )
+                assert "Forbidden" in str(sql_pragma.content) or sql_pragma.is_error
+
+                sql_sys = await client.call_tool(
+                    "execute_readonly_sql",
+                    {"sql": "SELECT * FROM sqlite_master"},
+                )
+                assert "Unapproved" in str(sql_sys.content) or sql_sys.is_error
+
+                sql_malformed = await client.call_tool(
+                    "execute_readonly_sql",
+                    {"sql": "SELECT * FROM orders SELECT"},
+                )
+                assert "Malformed" in str(sql_malformed.content) or sql_malformed.is_error
 
     anyio.run(_exercise)
 
@@ -217,4 +234,64 @@ def test_concurrent_csv_ingestion_and_edge_headers(tmp_path: Path):
     assert meta["tables"]["edge"]["rows"] == 1
     res = execute_readonly_sql(edge_db, "SELECT * FROM edge")
     assert res.ok and res.row_count == 1
+
+
+def test_sqlite_path_with_spaces_bom_empty_and_cleanup(tmp_path: Path):
+    """Regression: paths with spaces/#, UTF-8 BOM, empty CSVs, duplicate tables, and stale DB cleanup."""
+    from engine import cleanup_stale_session_dbs, quote_identifier
+
+    assert quote_identifier('a"b') == '"a""b"'
+
+    tricky_dir = tmp_path / "dir with spaces #1"
+    db_path = tricky_dir / "app_bi_curr.db"
+    bom_csv = "\ufefforder_id,amount\n1,42.5\n".encode("utf-8")
+    meta = load_csvs_to_sqlite({"sales.csv": bom_csv}, db_path)
+    assert meta["tables"]["sales"]["columns"] == ["order_id", "amount"]
+
+    res = execute_readonly_sql(db_path, "SELECT SUM(amount) AS total FROM sales")
+    assert res.ok and res.rows[0]["total"] == 42.5
+    schema = get_database_schema(db_path)
+    assert "sales" in schema["tables"]
+
+    with pytest.raises(ValueError, match="empty"):
+        load_csvs_to_sqlite({"empty.csv": b"   \n"}, tmp_path / "e.db")
+
+    with pytest.raises(ValueError, match="Duplicate sanitized table name"):
+        load_csvs_to_sqlite({"orders.csv": b"a\n1\n", "orders!.csv": b"a\n2\n"}, tmp_path / "d.db")
+
+    stale = tricky_dir / "app_bi_old123.db"
+    stale.write_bytes(b"stale")
+    orphan_tmp = tricky_dir / ".app_bi_x.tmp.db"
+    orphan_tmp.write_bytes(b"tmp")
+    removed = cleanup_stale_session_dbs(tricky_dir, keep_path=db_path, max_age_seconds=0)
+    assert removed >= 2
+    assert db_path.exists()
+    assert not stale.exists()
+    assert not orphan_tmp.exists()
+
+
+@pytest.mark.parametrize(
+    "malicious_or_malformed",
+    [
+        "SELECT * FROM sqlite_master",
+        "SELECT * FROM orders UNION SELECT 1,2,3,4,5,6,7 FROM sqlite_master",
+        "SELECT * FROM orders WHERE 1=1; ATTACH DATABASE 'x.db' AS x",
+        "SELECT * FROM orders WHERE (SELECT COUNT(*) FROM secret_table) > 0",
+        "SELECT nonexistent_col FROM orders",
+        "SELECT * FROM orders SELECT",
+        "WITH cte AS (SELECT order_id FROM orders) DELETE FROM orders",
+    ],
+)
+def test_sqlglot_blocks_injection_malformed_and_unapproved_schema(sample_db: Path, malicious_or_malformed: str):
+    res = execute_readonly_sql(sample_db, malicious_or_malformed)
+    assert not res.ok
+    assert res.error
+
+
+def test_sqlglot_allows_valid_cte_and_adds_outer_limit(sample_db: Path):
+    sql = "WITH sub AS (SELECT order_id, amount FROM orders LIMIT 5) SELECT * FROM sub"
+    res = execute_readonly_sql(sample_db, sql, row_limit=10)
+    assert res.ok
+    assert "LIMIT 10" in res.sql
+    assert res.row_count == 5
 

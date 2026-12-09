@@ -78,3 +78,25 @@ def test_select_relevant_metrics_filters_to_question():
     assert "aov" in rel
     assert "net_revenue" in rel
     assert "unique_customers" not in rel
+
+
+def test_dimension_validation_against_schema():
+    bad_dim_yaml = """
+version: "1.0"
+dimensions:
+  bad_dim:
+    table: orders
+    column: nonexistent_col
+metrics:
+  order_count:
+    description: "orders"
+    sql_expression: "COUNT(DISTINCT orders.order_id)"
+    sql_template: "SELECT COUNT(DISTINCT orders.order_id) AS order_count FROM orders"
+    synonyms: ["order count"]
+    tables: ["orders"]
+"""
+    with pytest.raises(ValueError, match="unknown column"):
+        load_and_validate_semantic_yaml(
+            bad_dim_yaml,
+            available_schema={"orders": {"order_id", "amount"}, "customers": {"customer_id"}},
+        )
