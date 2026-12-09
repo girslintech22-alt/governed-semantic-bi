@@ -7,7 +7,8 @@ from pathlib import Path
 from streamlit.testing.v1 import AppTest
 
 import app as app_module
-from agent import BIPlan, DiskCache as RealDiskCache, ReplayLLMClient
+from agent import BIPlan, ReplayLLMClient
+from agent import DiskCache as RealDiskCache
 from engine import (
     check_metric_schema_compatibility,
     generate_example_questions,
@@ -158,6 +159,8 @@ def test_app_degraded_mode_no_api_key(monkeypatch, tmp_path: Path):
 
     monkeypatch.setattr("dotenv.load_dotenv", lambda *a, **kw: False)
     monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.delenv("LANGFUSE_PUBLIC_KEY", raising=False)
+    monkeypatch.delenv("LANGFUSE_SECRET_KEY", raising=False)
     monkeypatch.setattr("streamlit.secrets", {})
     monkeypatch.setattr("agent.DiskCache", TempDiskCache)
 
@@ -165,6 +168,33 @@ def test_app_degraded_mode_no_api_key(monkeypatch, tmp_path: Path):
     at.run()
     assert not at.exception
     assert any("Degraded Mode" in i.value for i in at.info)
+
+    # Pre-seed a cached Tier 1 question on disk and verify degraded mode serves it
+    d_hash = at.session_state["dataset_meta"]["dataset_hash"]
+    c_hash = at.session_state["semantic_hash"]
+    cached_q = "Show net revenue by city"
+    disk_cache = TempDiskCache()
+    from agent import AgentResponse
+    disk_cache.set(
+        RealDiskCache.make_key(d_hash, cached_q, c_hash),
+        AgentResponse(
+            question=cached_q,
+            status="ok",
+            metric_used="net_revenue",
+            sql="SELECT 'Austin' AS city, 100.0 AS net_revenue",
+            rows=[{"city": "Austin", "net_revenue": 100.0}],
+            columns=["city", "net_revenue"],
+            insight="Cached city revenue.",
+        ),
+    )
+
+    at.text_input[0].set_value(cached_q)
+    _click_button(at.button, "Run Governed Query")
+    at.run()
+    assert not at.exception
+    assert at.session_state["last_response"].status == "ok"
+    assert at.session_state["last_response"].cache_hit is True
+    assert at.session_state["last_response"].llm_calls == 0
 
     # Tier 0 works with 0 key
     at.text_input[0].set_value("What is our net revenue?")
@@ -180,3 +210,29 @@ def test_app_degraded_mode_no_api_key(monkeypatch, tmp_path: Path):
     at.run()
     assert not at.exception
     assert at.session_state["last_response"].status == "needs_clarification"
+
+
+def test_app_recovers_if_session_db_deleted_between_reruns(monkeypatch, tmp_path: Path):
+    """Regression: if temp SQLite DB is deleted between Streamlit reruns, _init_session_state rebuilds it."""
+    class TempDiskCache(RealDiskCache):
+        def __init__(self, _path=None) -> None:
+            super().__init__(tmp_path / "rerun_cache.json")
+
+    monkeypatch.setattr("dotenv.load_dotenv", lambda *a, **kw: False)
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.setattr("streamlit.secrets", {})
+    monkeypatch.setattr("agent.DiskCache", TempDiskCache)
+
+    at = AppTest.from_file(APP_PATH, default_timeout=15)
+    at.run()
+    assert not at.exception
+
+    db_file = Path(at.session_state["db_path"])
+    assert db_file.exists()
+    db_file.unlink()
+    assert not db_file.exists()
+
+    # Rerun without clearing session_state["dataset_meta"] -> should rebuild DB cleanly
+    at.run()
+    assert not at.exception
+    assert db_file.exists()

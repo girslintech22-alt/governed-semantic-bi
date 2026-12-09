@@ -1,4 +1,5 @@
 version: "1.0"
+time_column: "orders.order_date"
 
 global_rules:
   - "Exclude cancelled orders (LOWER(TRIM(status)) = 'cancelled') from revenue, AOV, and completed order counts."
@@ -14,6 +15,20 @@ joins:
     right_key: customer_id
     join_type: LEFT JOIN
     description: "Link each order to its customer attributes (city, segment, name)."
+
+dimensions:
+  category:
+    table: orders
+    column: category
+    description: "Product category of the order."
+  city:
+    table: customers
+    column: city
+    description: "Customer city."
+  segment:
+    table: customers
+    column: segment
+    description: "Customer segment (Enterprise, SMB, Consumer)."
 
 metrics:
   net_revenue:

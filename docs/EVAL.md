@@ -1,32 +1,51 @@
-# Evaluation Report
+# Evaluation & Architecture Benchmarks
 
-All numbers below are directly measured from test and live runs in this workspace.
+## 1. Golden Evaluation Suite (34 Questions)
 
-## 1. Automated Test Suite (`pytest -q`)
+Categories covered across `GOLDEN_SUITE` (`tests/test_evaluation.py`):
+- **KPI (Tier 0 templates):** 4 questions (`G01`–`G04`)
+- **Filter & Group:** 8 questions (`G05`–`G10`, `G17`–`G18`)
+- **Time Series:** 3 questions (`G19`–`G21`)
+- **Joins:** 6 questions (`G11`–`G14`, `G22`–`G25`)
+- **Ambiguous (`needs_clarification`):** 4 questions (`G15`, `G26`–`G28`)
+- **Unsupported (`unanswerable`):** 4 questions (`G16`, `G29`–`G31`)
+- **Multi-step Investigation:** 2 questions (`G32`–`G33`)
+- **SQL Self-Correction:** 1 question (`G34`, plus `test_correction_loop_and_max_retries`)
 
-- **Command:** `pytest -q`
-- **Result:** **34 passed, 1 skipped** in **9.81s** (offline suite; `test_live_gemini_smoke_and_ablation` skipped when `RUN_LIVE_TESTS != 1`).
+### Offline Replay Results (Measured)
+Executed with deterministic **`ReplayLLMClient` replay fixtures** (not live Gemini calls) against SQLite (`customers.csv`: 18 rows, `orders.csv`: 200 rows), `use_cache=False`. Offline 100% accuracy reflects deterministic pipeline, SQLGlot AST validation, golden-SQL result matching, correction loop, and investigation playbook behavior under scripted plans:
 
-### Offline Golden Evaluation (`tests/test_evaluation.py::test_golden_evaluation_offline`)
-- **Questions evaluated:** 16 (`GOLDEN_SUITE`, `G01`–`G16`)
-- **Pass rate:** 16 / 16 (100% matched expected status, metric, and ground-truth SQLite rows)
-- **Tier 0 template hits (0 LLM calls):** 4 / 16 (`G01`–`G04`)
-- **Tier 1 / Clarify / Unanswerable (offline `ReplayLLMClient`):** 12 / 16
+| Metric | Measured Value |
+| --- | --- |
+| Questions evaluated | 34 |
+| Execution accuracy | 100.0% |
+| Metric selection accuracy | 100.0% |
+| Result correctness (vs golden SQL) | 100.0% |
+| Tool-selection accuracy | 100.0% |
+| Answer correctness | 100.0% |
+| Corrections triggered | 1 |
+| Avg latency per question | 6.87 ms |
+| Avg LLM calls per question | 0.91 (31 total) |
+| Max LLM calls per question | 2 (`G34` correction; hard cap is 3) |
 
-## 2. Streamlit UI Smoke Test (`streamlit.testing.v1.AppTest`)
+### Live Gemini Results
+- **Status:** Opt-in only (`@pytest.mark.live`, requires `RUN_LIVE_TESTS=1` and `GEMINI_API_KEY`; capped at <=15 questions).
+- **Not run in offline CI.**
 
-- **Tests:** `tests/test_app.py` (`test_secrets_precedence_over_env`, `test_data_profile_compatibility_and_examples`, `test_app_smoke_ui_flows`, `test_app_degraded_mode_no_api_key`) — all included in the 34 passed above.
-- **LLM Client:** `ReplayLLMClient` (0 API quota used)
-- **Verified flows:** `st.secrets` precedence, degraded mode (no key), data profile & metric compatibility warnings, schema-aware examples, 4-tab layout (`Ask` / `Dashboard` / `Semantic Layer` / `Monitoring`), Tier 0 (`llm_calls=0`), repeat cache hit (`llm_calls=0`), clarification flow, Pin to Dashboard, invalid YAML rejection, chart fallback to table, and Reset Session.
+---
 
-## 3. Minimal-Quota Live Gemini Check (`gemini-3.5-flash-lite`)
+## 2. Architecture Decisions (Measured)
 
-5 questions executed against live Gemini API (`gemini-3.5-flash-lite`):
+### DuckDB vs SQLite (`scripts/bench_duckdb.py`)
+Benchmarked on `data/customers.csv` (18 rows) and `data/orders.csv` (200 rows), 20 iterations:
 
-| Tag | Question | Status | Template Hit | LLM Calls | Corrections | Latency (ms) | Tokens | Notes |
-| --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| `T0-1` | What is our net revenue? | `ok` | `true` | 0 | 0 | 4.02 | 0 | Tier 0 SQLite only |
-| `T0-2` | What is the average order value? | `ok` | `true` | 0 | 0 | 2.62 | 0 | Tier 0 SQLite only |
-| `T1-1` | Show net revenue by category | `ok` | `false` | 1 | 0 | 3345.89 | 760 | Single-pass Tier 1 success |
-| `T1-2` | Which city has the highest net revenue? | `ok` | `false` | 1 | 0 | 965.23 | 810 | Single-pass Tier 1 + JOIN |
-| `CORR-1` | Show net revenue by city | `ok` | `false` | 2 (1 injected + 1 live) | 1 | 2321.64 | 203 | Attempt 1 injected bad SQL; Attempt 2 live correction added `JOIN customers` and succeeded |
+| Operation | SQLite | DuckDB |
+| --- | --- | --- |
+| CSV load (`customers` + `orders`) | 32.01 ms | 54.17 ms |
+| Template + JOIN aggregation (avg/iter) | 0.867 ms | 7.516 ms |
+| Template compatibility (4/4) | 4/4 | 4/4 |
+
+**Decision:** Keep **SQLite**. On <=5 MB CSV uploads, SQLite is faster on both load and aggregation, requires zero extra native binary dependencies, and provides `mode=ro`, `set_authorizer`, and `set_progress_handler` natively.
+
+### LangGraph vs Custom State Machine
+**Decision:** Keep the **explicit deterministic Python state machine** (`Plan -> Select tool -> Validate -> Execute -> Observe -> (Investigate | Correct | Respond)`) with `MAX_TOOL_CALLS=6` and `MAX_LLM_CALLS=3`. It provides the same explicit state transitions, conditional routing, and loop protection without adding `langgraph` + `langchain-core` + `langsmith` transitive dependencies or Streamlit Cloud cold-start overhead.
